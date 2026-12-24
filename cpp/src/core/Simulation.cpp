@@ -81,6 +81,7 @@ void Simulation::init(bool glAvailable) {
     sxShip = p.cable_len + 20;
     sxSrc = sxShip + p.src_offset;
     regridNow();
+    chooseEngine(true);
 }
 
 // ══════════════════════════════════════════════════════════════════════════
@@ -161,11 +162,7 @@ void Simulation::layoutRecord() {
     rec_ = r;
     sismo.assign(n, 0.0f);
     cpu_.setSismoSize(n);
-    std::string err;
-    if (gpuReady && !gpu_.setSismoStride(r.samples, err)) {
-        gpuReady = false;
-        badge = {BadgeKind::Cpu, "", "GPU Başlatılamadı: " + err};
-    }
+    if (gpuReady) gpu_.setSismoStride(r.samples);
 }
 
 void Simulation::rebuildEngines() {
@@ -185,19 +182,117 @@ void Simulation::rebuildEngines() {
     cpu_.setCpml(bx_, ax_, bz_, az_);
     threadStats.assign(cpu_.threadCount(), {});
     sismo.assign(sismoSize, 0.0f);
-    initGPU();
-    if (gpuReady) { gpu_.clearFields(); gpu_.clearPsi(); gpu_.clearSismo(); }
+    gpuReady = false;
+    chooseEngine(false);
+}
+
+void Simulation::chooseEngine(bool measure) {
+    if (engine == Engine::Gpu) {
+        if (!gpuReady) initGPU();
+        return;
+    }
+    if (engine == Engine::Cpu) {
+        gpuReady = false;
+        gpu_.releaseBuffers();
+        badge = {BadgeKind::ForcedCpu, "", "Hesaplama CPU'da: elle seçildi."};
+        return;
+    }
+    auto it = speeds_.find(engineKey());
+    if (it == speeds_.end()) {
+        if (!measure) {
+            gpuReady = false;
+            badge = {BadgeKind::Init, "", "Bu ızgarada CPU ve GPU'nun hızı birazdan ölçülecek."};
+            return;
+        }
+        // Which one is faster depends on the computer and the grid: the default model's frame
+        // takes 7-40 ms on a laptop's integrated GPU and 3 ms on its CPU, while a graphics card
+        // is several times faster than the CPU on large grids.
+        EngineSpeed sp;
+        if (!gpuReady) initGPU();
+        if (gpuReady) {
+            sp.cpuMs = measureEngine(false);
+            sp.gpuMs = measureEngine(true, sp.cpuMs);
+        } else {
+            sp.failed = badge;
+        }
+        it = speeds_.emplace(engineKey(), sp).first;
+    }
+    const EngineSpeed& sp = it->second;
+    if (sp.gpuMs == 0) {
+        gpuReady = false;
+        badge = sp.failed;   // says why
+        return;
+    }
+    char t[200];
+    std::snprintf(t, sizeof(t), "Otomatik seçim. Bu ızgarada bir kare CPU'da %.1f ms, GPU'da %.1f ms sürüyor.", sp.cpuMs, sp.gpuMs);
+    if (sp.gpuMs <= 1.1 * sp.cpuMs) {   // equal: the GPU, it leaves the processor to other programs
+        if (!gpuReady) initGPU();
+        if (gpuReady) badge.reason = t;
+    } else {
+        gpuReady = false;
+        gpu_.releaseBuffers();
+        badge = {BadgeKind::AutoCpu, "", t};
+    }
+}
+
+Simulation::EngineSpeed Simulation::engineSpeed() const {
+    const auto it = speeds_.find(engineKey());
+    return it == speeds_.end() ? EngineSpeed{} : it->second;
+}
+
+// Batches of zeros over the whole grid, as a run sends them: with the recording, the colouring
+// and the readback. A frame that takes long is not run whole: two batch sizes give the time per
+// step and the time that every batch takes whatever its length.
+double Simulation::measureEngine(bool gpu, double rival) {
+    const bool ready = gpuReady, box = p.expanding_box;
+    const Mode m = mode;
+    gpuReady = gpu;
+    p.expanding_box = false;
+    mode = Mode::Trad;
+    double total = 0;
+    auto run = [&](int steps) {
+        const auto t0 = std::chrono::steady_clock::now();
+        submitBatch(steps);
+        waitInFlight(false);
+        const double t = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        total += t;
+        return t;
+    };
+    const int frame = std::clamp((int)(p.speed_ms / 1000.0 / dtPhy()), 1, MAX_STEPS);
+    // The CPU threads take a step each: fewer steps than threads leave some of them idle
+    const int lo = std::min(frame, gpu ? 2 : cpu_.threadCount());
+    double tLo = run(lo);   // compiles, pages in, raises the clock rate: counts only if it is long anyway
+    if (tLo < 40) tLo = run(lo);
+    const int hi = std::clamp((int)(lo * 25.0 / std::max(tLo, 1e-3)), std::min(2 * lo, frame), frame);
+    double tHi = run(hi);
+    auto estimate = [&] {
+        if (hi == frame) return tHi;
+        const double perStep = tHi > tLo ? (tHi - tLo) / (hi - lo) : tHi / hi;
+        return tHi + perStep * (frame - hi);
+    };
+    // The best of ~100 ms: other programs only add time. An idle GPU lowers its clock rate and is
+    // up to 4 times slower at first (seen on Intel Graphics, for seconds): where that could turn
+    // the choice, it goes on while it still gains speed.
+    double lastGain = 0;
+    for (int k = 0; k < 500; k++) {
+        const bool close = rival > 0 && estimate() > 1.1 * rival && estimate() < 4 * rival;
+        const bool enough = total > 100 && (k >= 2 || total > 400);
+        if (enough && !(close && total < 800 && total - lastGain < 250)) break;
+        if (hi < frame) tLo = std::min(tLo, run(lo));
+        const double t = run(hi);
+        if (t < 0.98 * tHi) lastGain = total;
+        tHi = std::min(tHi, t);
+    }
+    gpuReady = ready;
+    p.expanding_box = box;
+    mode = m;
+    return estimate();
 }
 
 void Simulation::initGPU() {
     if (!glAvailable_) {
         gpuReady = false;
         badge = {BadgeKind::Cpu, "", "OpenGL bağlamı oluşturulamadı; CPU ile devam ediliyor."};
-        return;
-    }
-    if (userForceCPU) {
-        gpuReady = false;
-        badge = {BadgeKind::ForcedCpu, "", "Kullanıcı isteğiyle GPU devre dışı bırakıldı."};
         return;
     }
     if (!gpuCapable_) {
@@ -220,8 +315,10 @@ void Simulation::initGPU() {
         gpu_.setMaterial(mat_);
         gpu_.setCpml(bx_, ax_, bz_, az_);
         gpu_.setObs(obsXg_, obsYg_);
-        if (gpu_.setSismoStride(rec_.samples, err) && gpu_.ensurePrograms(p.fd_order, err)) {
-            badge = {BadgeKind::Gpu, gpuRenderer_, "Hazır: Önceki OpenGL yapılandırması yeniden kullanılıyor."};
+        gpu_.setSismoStride(rec_.samples);
+        if (gpu_.ensurePrograms(p.fd_order, err)) {
+            gpu_.clearFields(); gpu_.clearPsi(); gpu_.clearSismo();
+            badge = {BadgeKind::Gpu, gpuRenderer_, "OpenGL compute motoru çalışıyor."};
             gpuReady = true;
             return;
         }
@@ -230,7 +327,7 @@ void Simulation::initGPU() {
         gpu_.setCpml(bx_, ax_, bz_, az_);
         gpu_.setObs(obsXg_, obsYg_);
         if (gpu_.ensurePrograms(p.fd_order, err)) {
-            badge = {BadgeKind::Gpu, gpuRenderer_, "OpenGL compute motoru başarıyla başlatıldı ve çalışıyor."};
+            badge = {BadgeKind::Gpu, gpuRenderer_, "OpenGL compute motoru çalışıyor."};
             gpuReady = true;
             return;
         }
@@ -556,7 +653,7 @@ void Simulation::startMode(Mode m) {
     accumulated_ = 0;
     shotsMain = shotsSrc = 0;
     waitInFlight(false);
-    if (!userForceCPU && !gpuReady) initGPU();
+    if (engine == Engine::Gpu && !gpuReady) initGPU();
     beginCycle(sxShip);
 }
 
@@ -581,6 +678,7 @@ void Simulation::beginCycle(double shipX) {
     switchStep_ = cycleSwitchStep();
     clearAllFields();
     clearSismoAll();
+    if (engine == Engine::Auto) chooseEngine(true);
     fireShot(true, 0);
     if (mode == Mode::SLO) fireShot(false, sloDelayMs(line_.active ? line_.shot + 1 : shotsMain) / rec_.dtMs);
 }
@@ -634,17 +732,13 @@ void Simulation::togglePause() {
     paused = !paused;
 }
 
-void Simulation::toggleComputeEngine() {
-    userForceCPU = !userForceCPU;
+void Simulation::setEngine(Engine e) {
+    if (e == engine && e != Engine::Auto) return;
     const Mode cur = mode;
-    if (cur != Mode::None) stopMode();
-    if (userForceCPU) {
-        gpuReady = false;
-        badge = {BadgeKind::ForcedCpu, "", "Kullanıcı isteğiyle GPU devre dışı bırakıldı."};
-    } else {
-        initGPU();
-        if (gpuReady) { gpu_.clearFields(); gpu_.clearPsi(); gpu_.clearSismo(); }
-    }
+    stopMode();   // zero fields and recordings
+    engine = e;
+    if (e == Engine::Auto) speeds_.clear();
+    chooseEngine(true);
     if (cur != Mode::None) startMode(cur);
 }
 
@@ -767,8 +861,13 @@ void Simulation::update(double now, double frameDt) {
 
     // Settings changed since the shot fired. While paused the record stays on screen as it is;
     // the shot starts again when the run goes on.
-    if (mode == Mode::None) layoutRecord();   // idle: the empty panels follow the record length
-    else if (!line_.active && !paused && (restart_ || restartX_ || !sameRecord(p, atShot_, mode))) restartShot();
+    if (mode == Mode::None) {
+        layoutRecord();   // the empty panels follow the record length
+        // A new grid: measure the engines once the slider rests, so that the start does not wait
+        if (engine != Engine::Auto || regridPending_ || speeds_.count(engineKey())) unmeasuredSince_ = -1;
+        else if (unmeasuredSince_ < 0) unmeasuredSince_ = now;
+        else if (now - unmeasuredSince_ > 0.4) chooseEngine(true);
+    } else if (!line_.active && !paused && (restart_ || restartX_ || !sameRecord(p, atShot_, mode))) restartShot();
 
     if (line_.active && instability) {
         finishLine(false, "Simülasyon kararsızlaştı (sayısal patlama). Zaman katsayısını düşürüp yeniden deneyin");
@@ -1003,6 +1102,7 @@ void Simulation::submitBatch(int steps) {
     inflight_.gpu = useGpu;
     inflight_.steps = steps;
     inflight_.dtPhy = dt_phy;
+    sampleRows(J, inflight_.rows);
     inflight_.sxShip = sx;
     inflight_.sxSrc = sxs;
     if (useGpu) gpu_.submit(J, waveTex);
@@ -1016,11 +1116,19 @@ void Simulation::completeBatch() {
     sxShip = inflight_.sxShip;
     sxSrc = inflight_.sxSrc;
 
+    // The samples the batch added to: they alone changed
+    const std::vector<float>& from = inflight_.gpu ? gpu_.sismo() : cpu_.sismo();
+    const size_t stride = rec_.samples;
+    for (int i = 0; i < N_REC + N_OBS && from.size() == sismo.size(); i++)
+        for (const SampleRow& r : inflight_.rows) {
+            const size_t q = (i < N_REC ? r.off + i * stride : (N_REC + i) * stride) + r.gy;
+            sismo[q] = from[q];
+            if (badFloat(from[q], 1e10f)) setInstability();
+        }
+
     if (inflight_.gpu) {
-        sismo = gpu_.sismo();
         if (gpu_.instabilityDetected()) setInstability();
     } else {
-        sismo = cpu_.sismo();
         const auto& st = cpu_.lastStats();
         if (threadStats.size() != st.size()) threadStats.assign(st.size(), {});
         for (size_t i = 0; i < st.size(); i++) {
@@ -1041,13 +1149,6 @@ void Simulation::completeBatch() {
         }
         if (cpu_.instabilityDetected()) setInstability();
     }
-    checkInstabilityFromSismo();
-}
-
-void Simulation::checkInstabilityFromSismo() {
-    if (instability) return;
-    for (float v : sismo)
-        if (badFloat(v, 1e10f)) { setInstability(); return; }
 }
 
 void Simulation::setInstability() { instability = true; }

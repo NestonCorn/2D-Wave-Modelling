@@ -14,7 +14,7 @@ layout(std430, binding = 5) buffer B5 { float psiVz[]; };
 layout(std430, binding = 6) buffer B6 { float psiPx[]; };
 layout(std430, binding = 7) buffer B7 { float psiPz[]; };
 layout(std430, binding = 8) readonly buffer B8 { float cpml[]; };   // bx[W] | ax[W] | bz[H] | az[H]
-layout(std430, binding = 9) buffer B9 { float sismo[]; };
+layout(std430, binding = 9) buffer B9 { float sismo[]; };   // the batch's samples: row gy_pix, column trace
 struct StepData {
     float si0, sj0, val0, act0;
     float si1, sj1, val1, act1;
@@ -31,7 +31,7 @@ layout(std140, binding = 0) uniform Params {
     int W; int H; int boxX0; int boxY0;
     int boxX1; int boxY1; int sjSurf; int nRec;
     int nObs; int freeSurf; float dt; float scale;
-    float cable; float gain; int GH; int _pad;
+    float cable; float gain; int _pad0; int _pad1;
 };
 uniform int uStep;
 
@@ -166,7 +166,8 @@ void main() {
 }
 )GLSL";
 
-// Phase 3c: sismogram recording (streamer receivers, then OBS)
+// Phase 3c: sismogram recording (streamer receivers, then OBS) into the samples of this batch:
+// GpuSolver::submit puts the row in gy_pix and rec_valid = 2 on the first step of a row
 inline const char* kSismo = R"GLSL(
 layout(local_size_x = 128) in;
 float node(int i, int j) { return (i > 0 && i < W && j > 0 && j < H) ? P[j * W + i] : 0.0; }
@@ -175,18 +176,15 @@ void main() {
     StepData s = steps[uStep];
     if (r >= nRec + nObs || s.rec_valid < 0.5) return;
     int gy = int(s.gy_pix);
-    if (gy < 0 || gy >= GH) return;
-    float rx, ry; int base;
+    float rx, ry;
     if (r < nRec) {
         float spacing = nRec > 1 ? cable / float(nRec - 1) : 0.0;
         float norm = nRec > 1 ? float(r) / float(nRec - 1) : 0.0;
         rx = s.cable_head_x - cable + float(r) * spacing;
         ry = s.ry_tail + (s.ry_head - s.ry_tail) * norm;
-        base = int(s.sismo_off) + r * GH;
     } else {
         int o = r - nRec;
         rx = obsPos[o].x; ry = obsPos[o].y;
-        base = nRec * 2 * GH + o * GH;
     }
     // Kaiser-windowed sinc along x (recvKernel in SolverTypes.hpp, tabulated), linear along z
     // (see CpuSolver::serialRows)
@@ -205,8 +203,9 @@ void main() {
     }
     top /= sum; bot /= sum;
     float amp = top + wy * (bot - top);
-    int idx = base + gy;
-    sismo[idx] += amp * (s.rec_w > 0.0 ? s.rec_w : 1.0);   // mean over the row's steps
+    int idx = gy * (nRec + nObs) + r;
+    amp *= s.rec_w > 0.0 ? s.rec_w : 1.0;   // mean over the row's steps
+    sismo[idx] = s.rec_valid > 1.5 ? amp : sismo[idx] + amp;
 }
 )GLSL";
 

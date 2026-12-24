@@ -1,6 +1,7 @@
 // Headless checks + benchmark for the FDTD core.
 //   fdtd_tests            → run all tests (exit code 0 = pass)
 //   fdtd_tests --bench    → also run the steps/s benchmark
+//   fdtd_tests --part k/n → a share of them; --speed → the tests that compare times
 //   fdtd_tests --snap DIR / --simsnap DIR MODE [minphase] / --pml / --trace FILE [minphase]  → wavefield snapshots (PGM) and CPML absorption check
 #include <glad/glad.h>
 #include <GLFW/glfw3.h>
@@ -117,9 +118,10 @@ static void testGpuReinit(bool haveGpu) {
     std::printf("[gpu reinit] new solvers start from zero, clears zero the buffers\n");
     if (!haveGpu) { std::printf("  SKIP: no OpenGL 4.3 context\n"); return; }
     Setup s = makeSetup(1200, 480, 4);
-    const size_t N = (size_t)s.W * s.H, nSismo = (size_t)(s.nRec * 2 + s.nObs) * kSismoStride;
+    const size_t N = (size_t)s.W * s.H;
     const int fields[] = {0, 1, 2, 4, 5, 6, 7};   // P, Vx, Vz, psi x4 (Binding in GpuSolver.cpp)
-    double worstInit = 0, worstClear = 0, ran = 0;
+    double worstInit = 0, worstClear = 0, ran = 0, again = 0;
+    std::vector<float> first;
     for (int inst = 0; inst < 4; inst++) {
         GpuSolver gpu;
         std::string err;
@@ -138,12 +140,21 @@ static void testGpuReinit(bool haveGpu) {
         ran = std::max(ran, maxOf(0, N));
         gpu.clearFields(); gpu.clearPsi(); gpu.clearSismo();
         for (int b : fields) worstClear = std::max(worstClear, maxOf(b, N));
-        worstClear = std::max(worstClear, maxOf(9, nSismo));
+        for (float x : gpu.sismo()) worstClear = std::max(worstClear, (double)std::fabs(x));
+        // The same batch on the cleared solver records the same: nothing is left of the last one
+        for (int run = 0; run < 2; run++) {
+            gpu.clearFields(); gpu.clearPsi(); gpu.clearSismo();
+            gpu.submit(makeJob(s, st, 6), 0);
+            gpu.wait();
+            if (first.empty()) first = gpu.sismo();
+            for (size_t i = 0; i < first.size(); i++) again = std::max(again, (double)std::fabs(first[i] - gpu.sismo()[i]));
+        }
         gpu.destroy();
     }
     std::printf("  4 solvers: max |field| after init %.3g, after a batch %.3g, after clear %.3g\n", worstInit, ran, worstClear);
     CHECK(ran > 1e-3, "the batch did not move the wavefield");
     CHECK(worstInit == 0, "a new GPU solver started with non-zero fields (%.3g)", worstInit);
+    CHECK(again == 0, "the same batch after a clear records something else (%.3g)", again);
     CHECK(worstClear == 0, "GPU clears left non-zero values (%.3g)", worstClear);
 }
 
@@ -215,7 +226,7 @@ static void testSourceBetweenNodes() {
     std::printf("[source position] source between grid nodes: a shift of the whole setup leaves the record unchanged\n");
     auto run = [](double shift, double dz, bool fs) {
         Simulation sim;
-        sim.userForceCPU = true;
+        sim.engine = Engine::Cpu;
         sim.p.dh = 4;
         sim.p.free_surface = fs;
         sim.p.ship_speed_knots = 0;
@@ -1429,7 +1440,7 @@ static void scatterDemo(const std::string& outDir, double flatAt) {
     for (const Run& r : {Run{"old_dh4", 4, false}, Run{"new_dh4", 4, true}, Run{"old_dh1", 1, false}, Run{"ref_dh1", 1, true}}) {
         const auto t0 = std::chrono::steady_clock::now();
         Simulation sim;
-        sim.userForceCPU = true;
+        sim.engine = Engine::Cpu;
         sim.p.dh = r.dh;
         sim.p.cell_average = r.avg;
         sim.p.free_surface = false;
@@ -1554,7 +1565,7 @@ static void imageRun(int argc, char** argv) {
         if (!only.empty() && ("," + only + ",").find("," + std::string(r.name) + ",") == std::string::npos) continue;
         const auto t0 = std::chrono::steady_clock::now();
         Simulation sim;
-        sim.userForceCPU = true;
+        sim.engine = Engine::Cpu;
         sim.p.dh = r.dh;
         sim.p.cell_average = r.avg;
         sim.p.smooth_boundaries = smoothB && r.avg;   // the old_ runs: the way it was before both
@@ -1717,7 +1728,7 @@ static void testRegridAfterRun() {
         // a ship at rest: the source fires where it is (not at the node below), so a ship that
         // moved during the first run would fire from elsewhere
         Simulation a;
-        a.userForceCPU = true;
+        a.engine = Engine::Cpu;
         a.p.ship_speed_knots = 0;
         a.init(false);
         double now = 0;
@@ -1733,7 +1744,7 @@ static void testRegridAfterRun() {
         a.cpuSolver().wait();
 
         Simulation b;   // the same run on a fresh simulation at that spacing
-        b.userForceCPU = true;
+        b.engine = Engine::Cpu;
         b.p.ship_speed_knots = 0;
         b.p.dh = dh;
         b.init(false);
@@ -1951,7 +1962,7 @@ Run run(Mode mode, int shots, const std::function<void(Simulation&)>& prepare,
     std::filesystem::remove_all(root, ec);
     std::filesystem::create_directories(root);
     Simulation sim;
-    sim.userForceCPU = true;
+    sim.engine = Engine::Cpu;
     sim.p.speed_ms = 16;
     prepare(sim);
     sim.startMode(mode);
@@ -2163,7 +2174,7 @@ static void testSloDelay() {
     double lo = 1e9, hi = 0;
     for (float dh : {8.0f, 4.0f, 2.0f}) {
         Simulation sim;
-        sim.userForceCPU = true;
+        sim.engine = Engine::Cpu;
         sim.p.dh = dh;
         sim.init(false);
         sim.startMode(Mode::SLO);
@@ -2189,7 +2200,7 @@ static void testSloDelay() {
     std::printf("  20 ms + 0..100 ms random: 500 shots from %.1f to %.1f ms, mean %.1f\n", mn, mx, mean);
     CHECK(same && mn >= 20 && mn < 25 && mx <= 120 && mx > 115 && std::fabs(mean - 70) < 5, "random delays %.1f - %.1f, mean %.1f", mn, mx, mean);
     // The live run fires shot 1 after the delay of shot 1
-    b.userForceCPU = true;
+    b.engine = Engine::Cpu;
     b.init(false);
     b.startMode(Mode::SLO);
     CHECK(b.shots.size() == 2 && std::fabs(b.shots[1].t0 * b.dtPhy() * 1000 - a.sloDelayMs(1)) < 1e-6, "shot 1 did not take its delay");
@@ -2242,7 +2253,7 @@ static void testGpuRecordLength(bool haveGpu) {
     std::vector<float> rec[2];
     for (int gpu = 0; gpu < 2; gpu++) {
         Simulation sim;
-        sim.userForceCPU = !gpu;
+        sim.engine = gpu ? Engine::Gpu : Engine::Cpu;
         sim.p.speed_ms = 40; sim.p.sismo_only = true;
         sim.init(true);
         CHECK(sim.usingGpu() == (gpu == 1), "engine: %s", sim.badge.reason.c_str());
@@ -2267,6 +2278,236 @@ static void testGpuRecordLength(bool haveGpu) {
     CHECK(mx > 0 && d < 1e-3 * mx, "GPU recordings differ from the CPU's (%.2e of %.3g)", d, mx);
 }
 
+// ── Speed ───────────────────────────────────────────────────────────────────
+namespace speedtest {
+using Clock = std::chrono::steady_clock;
+double msFrom(Clock::time_point a) { return std::chrono::duration<double, std::milli>(Clock::now() - a).count(); }
+double median(std::vector<double> v) { std::sort(v.begin(), v.end()); return v.empty() ? 0.0 : v[v.size() / 2]; }
+// One frame's work, start to finish: take the last batch in, send the next one, wait for it
+void step(Simulation& sim, double& now) {
+    now += 1.0 / 60;
+    sim.update(now, 1.0 / 60);
+    sim.cpuSolver().wait();
+    sim.gpuSolver().wait();
+}
+// Median time of a frame (ms) over the whole grid
+double frameMs(Simulation& sim, int frames = 15) {
+    sim.p.expanding_box = false;
+    sim.startMode(Mode::Trad);
+    double now = 0;
+    while (sim.cycle_t == 0) step(sim, now);   // the travel times of a large model take a while
+    for (int k = 0; k < 3; k++) step(sim, now);
+    std::vector<double> t;
+    for (int k = 0; k < frames; k++) {
+        const auto t0 = Clock::now();
+        step(sim, now);
+        t.push_back(msFrom(t0));
+    }
+    return median(t);
+}
+// Other programs keeping every logical processor busy
+struct Load {
+    std::atomic<bool> stop{false};
+    std::vector<std::thread> th;
+    explicit Load(int n) {
+        for (int i = 0; i < n; i++) th.emplace_back([this] { volatile double x = 1; while (!stop.load(std::memory_order_relaxed)) x = x * 1.0000001 + 1e-9; });
+    }
+    ~Load() { stop = true; for (auto& t : th) t.join(); }
+};
+} // namespace speedtest
+
+// Left to itself the program must run on the engine that is faster on this computer and grid.
+// It took the GPU whenever there was one: on a laptop's integrated graphics a frame of the
+// default model took up to 50 ms there and 4-6 ms on the CPU.
+static void testEngineChoice(bool haveGpu) {
+    using namespace speedtest;
+    std::printf("[engine choice] the faster engine is used\n");
+    if (!haveGpu) { std::printf("  SKIP: no OpenGL 4.3 context\n"); return; }
+    struct C { const char* name; float W, H, dh; int frames; };
+    for (const C& c : {C{"1200 x 480 m, 4 m", 1200, 480, 4, 15}, C{"6000 x 2400 m, 4 m", 6000, 2400, 4, 7},
+                       C{"1200 x 480 m, 1 m", 1200, 480, 1, 4}}) {
+        // Another program that starts or stops in between spoils the comparison: up to 5 tries
+        std::string wrong = "-";
+        for (int tries = 0; tries < 5 && !wrong.empty(); tries++) {
+            wrong.clear();
+            double ms[2];
+            for (int gpu = 0; gpu < 2; gpu++) {
+                Simulation sim;
+                sim.engine = gpu ? Engine::Gpu : Engine::Cpu;
+                sim.p.domain_W = c.W; sim.p.domain_H = c.H; sim.p.dh = c.dh;
+                sim.init(true);
+                ms[gpu] = frameMs(sim, c.frames);
+                CHECK(sim.usingGpu() == (gpu == 1), "%s: the engine picked by hand is not used (%s)", c.name, sim.badge.reason.c_str());
+            }
+            Simulation sim;
+            sim.p.domain_W = c.W; sim.p.domain_H = c.H; sim.p.dh = c.dh;
+            sim.init(true);
+            sim.startMode(Mode::Trad);
+            const Simulation::EngineSpeed sp = sim.engineSpeed();
+            std::printf("  %-20s a frame takes %.1f ms on the CPU, %.1f ms on the GPU (expected %.1f, %.1f); runs on the %s\n", c.name, ms[0], ms[1],
+                        sp.cpuMs, sp.gpuMs, sim.usingGpu() ? "GPU" : "CPU");
+            // The short measurement must stand for a whole frame: the choice hangs on it. An idle
+            // GPU starts at a low clock rate, so its time may come out several times too long.
+            if (sp.cpuMs > 2 * ms[0] || sp.cpuMs < 0.4 * ms[0]) wrong = "the time expected on the CPU is not the time measured";
+            if (sp.gpuMs > 6 * ms[1] || sp.gpuMs < 0.25 * ms[1]) wrong = "the time expected on the GPU is not the time measured";
+            if (ms[sim.usingGpu()] > 1.5 * ms[!sim.usingGpu()]) wrong = "runs on the slower engine";
+        }
+        CHECK(wrong.empty(), "%s: %s", c.name, wrong.c_str());
+    }
+}
+
+// Only the samples a batch adds may cost time, not the whole record: every frame used to copy
+// and check all of it (121 MB here), on the GPU engine over the bus as well.
+static void testRecordCopyCost(bool haveGpu) {
+    using namespace speedtest;
+    std::printf("[record copy] time per frame with a short and a long record, 1501 receivers\n");
+    for (int gpu = 0; gpu < 2; gpu++) {
+        if (gpu && !haveGpu) { std::printf("  SKIP: no OpenGL 4.3 context\n"); break; }
+        // Frames of the two in turn: the speed of the machine drifts (clock rates, other programs)
+        Simulation sim[2];
+        double now[2] = {0, 0};
+        std::vector<double> t[2];
+        for (int k = 0; k < 2; k++) {
+            sim[k].engine = gpu ? Engine::Gpu : Engine::Cpu;
+            sim[k].p.cable_len = 1500; sim[k].p.receiver_spacing = 1;
+            sim[k].p.sismo_ms = k ? 10000 : 500;
+            sim[k].p.expanding_box = false;
+            sim[k].init(gpu == 1);
+            sim[k].startMode(Mode::Trad);
+        }
+        for (int f = 0; f < 24; f++)
+            for (int k = 0; k < 2; k++) {
+                const auto t0 = Clock::now();
+                step(sim[k], now[k]);
+                if (f >= 4) t[k].push_back(msFrom(t0));
+            }
+        const double ms[2] = {*std::min_element(t[0].begin(), t[0].end()), *std::min_element(t[1].begin(), t[1].end())};
+        std::printf("  %s: %.1f ms with 500 ms records, %.1f ms with 10000 ms records\n", gpu ? "GPU" : "CPU", ms[0], ms[1]);
+        CHECK(ms[1] < 1.6 * ms[0] + 1, "%s: a frame takes %.1f ms with a long record, %.1f ms with a short one", gpu ? "GPU" : "CPU", ms[1], ms[0]);
+    }
+}
+
+// The CPU engine must not collapse while other programs use the processor. Its threads spun
+// while they waited for each other: a waiting thread kept the processor from the one it waited for.
+static void testCpuUnderLoad() {
+    using namespace speedtest;
+    std::printf("[cpu under load] the pipelined scheme with every logical processor busy\n");
+    Setup s = makeSetup(1200, 480, 4.0);
+    const int hc = std::max(2, (int)std::thread::hardware_concurrency()), steps = 200;
+    const auto st = makeSteps(s, 0, steps, 1e9);
+    const BatchJob J = makeJob(s, st, 10);
+    double ms[2][2];   // [pipelined][loaded]
+    for (int loaded = 0; loaded < 2; loaded++) {
+        Load load(loaded ? hc : 0);
+        CpuSolver cpu[2];
+        std::vector<double> t[2];
+        for (int pipe = 0; pipe < 2; pipe++) {
+            cpu[pipe].init(s.W, s.H, std::min(hc / 2 + 1, s.H / 16), (size_t)(s.nRec * 2 + s.nObs) * kSismoStride);
+            cpu[pipe].setMaterial(materialOf(s));
+            cpu[pipe].setCpml(s.bx, s.ax, s.bz, s.az);
+            cpu[pipe].setPipelined(pipe == 1);
+        }
+        for (int k = 0; k < 16; k++)   // in turn, as in testRecordCopyCost
+            for (int pipe = 0; pipe < 2; pipe++) {
+                const auto t0 = Clock::now();
+                cpu[pipe].submit(J);
+                cpu[pipe].wait();
+                if (k) t[pipe].push_back(msFrom(t0));
+            }
+        for (int pipe = 0; pipe < 2; pipe++) ms[pipe][loaded] = median(t[pipe]);
+    }
+    std::printf("  %d steps: barriers %.1f ms, %.1f ms under load; pipelined %.1f ms, %.1f ms under load (%.1f times slower)\n", steps,
+                ms[0][0], ms[0][1], ms[1][0], ms[1][1], ms[1][1] / ms[1][0]);
+    CHECK(ms[1][1] < 1.5 * ms[0][1], "under load the pipelined scheme takes %.1f ms, the barrier scheme %.1f ms", ms[1][1], ms[0][1]);
+}
+
+// Both engines through the controller, in CLO: the recordings of the two shots go to different
+// places, and the batch that ends the first record holds samples of both
+static void testGpuRecordsClo(bool haveGpu) {
+    using namespace speedtest;
+    std::printf("[gpu records] both records of a CLO cycle, CPU against GPU\n");
+    if (!haveGpu) { std::printf("  SKIP: no OpenGL 4.3 context\n"); return; }
+    std::vector<float> rec[2];
+    for (int gpu = 0; gpu < 2; gpu++) {
+        Simulation sim;
+        sim.engine = gpu ? Engine::Gpu : Engine::Cpu;
+        sim.p.sismo_ms = 500;
+        sim.p.speed_ms = 23;            // batches that end in the middle of a stored sample
+        sim.p.ship_speed_knots = 12;
+        sim.p.shot_interval = 6.25f;    // the source vessel fires after 1.01 s
+        sim.p.skip_gap = false;
+        sim.init(true);
+        sim.startMode(Mode::CLO);
+        double now = 0;
+        for (int guard = 0; guard < 2000 && sim.cycle_t * sim.dtPhy() < 1.55; guard++) step(sim, now);
+        CHECK(sim.usingGpu() == (gpu == 1) && sim.shotsSrc == 1 && sim.shotsMain == 1, "engine %d: no complete cycle (%s)", gpu, sim.badge.reason.c_str());
+        rec[gpu] = sim.sismo;
+    }
+    CHECK(rec[0].size() == rec[1].size() && !rec[0].empty(), "sizes %zu, %zu", rec[0].size(), rec[1].size());
+    if (rec[0].size() != rec[1].size()) return;
+    double d = 0, mx = 0;
+    size_t used = 0;
+    for (size_t i = 0; i < rec[0].size(); i++) {
+        d = std::max(d, (double)std::fabs(rec[0][i] - rec[1][i]));
+        mx = std::max(mx, (double)std::fabs(rec[0][i]));
+        used += rec[0][i] != 0;
+    }
+    std::printf("  %zu of %zu samples in use, max |CPU - GPU| %.2e of %.3g\n", used, rec[0].size(), d, mx);
+    CHECK(mx > 0 && used > rec[0].size() / 3 && d < 1e-4 * mx, "GPU recordings differ from the CPU's (%.2e of %.3g, %zu samples in use)", d, mx, used);
+}
+
+// Changing the engine or the grid: the run goes on with the engine asked for, a new grid is
+// measured while idle, and neither the measurement nor the other engine leaves a trace in the record
+static void testEngineSwitch(bool haveGpu) {
+    using namespace speedtest;
+    std::printf("[engine switch] by hand during a run, and a new grid\n");
+    auto setup = [&](Simulation& s, Engine e) {
+        s.engine = e;
+        s.p.ship_speed_knots = 0;   // every run from the same place
+        s.p.sismo_ms = 500;
+        s.init(haveGpu);
+    };
+    auto runTo = [](Simulation& s, double sec) { double now = 0; while (s.cycle_t * s.dtPhy() < sec) step(s, now); };
+    Simulation a, b;
+    setup(a, Engine::Cpu);
+    a.p.dh = 5; a.onGridSize(0);
+    a.update(1, 1.0 / 60);
+    a.startMode(Mode::Trad);
+    runTo(a, 0.4);
+
+    setup(b, Engine::Auto);
+    CHECK(!haveGpu || (b.engineSpeed().cpuMs > 0 && b.engineSpeed().gpuMs > 0), "the engines were not measured at the start");
+    b.startMode(Mode::Trad);
+    runTo(b, 0.1);
+    for (Engine e : {Engine::Gpu, Engine::Cpu, Engine::Auto}) {
+        b.setEngine(e);
+        CHECK(b.mode == Mode::Trad && b.cycle_t == 0, "the run did not start again with the other engine");
+        CHECK(e == Engine::Auto || !haveGpu || b.usingGpu() == (e == Engine::Gpu), "engine %d asked for, %s in use", (int)e, b.usingGpu() ? "GPU" : "CPU");
+        runTo(b, 0.1);
+    }
+    b.stopMode();
+    b.p.dh = 5; b.onGridSize(10);
+    int frames = 0;
+    for (double now = 10; now < 12; now += 1.0 / 60) {
+        b.update(now, 1.0 / 60);
+        if (b.SCALE == 5 && b.engineSpeed().cpuMs == 0) frames++;
+    }
+    CHECK(b.SCALE == 5 && (!haveGpu || b.engineSpeed().cpuMs > 0), "the new grid was not measured while idle");
+    CHECK(!haveGpu || frames > 10, "measured after %d frames: while the slider may still move", frames);
+    b.setEngine(Engine::Cpu);
+    b.startMode(Mode::Trad);
+    runTo(b, 0.4);
+    double d = 0, mx = 0;
+    CHECK(a.sismo.size() == b.sismo.size(), "sizes %zu, %zu", a.sismo.size(), b.sismo.size());
+    if (a.sismo.size() != b.sismo.size()) return;
+    for (size_t i = 0; i < a.sismo.size(); i++) {
+        d = std::max(d, (double)std::fabs(a.sismo[i] - b.sismo[i]));
+        mx = std::max(mx, (double)std::fabs(a.sismo[i]));
+    }
+    std::printf("  record after the changes against a fresh run: max difference %.2e of %.3g\n", d, mx);
+    CHECK(mx > 0 && d == 0, "the record differs from a fresh run's (%.2e of %.3g)", d, mx);
+}
+
 // The time-step limit shown must be the real one: just below it the run stays stable, just
 // above it blows up. Orders 8 and 10 used rounded coefficient sums (1.28, 1.31 instead of
 // 1.2863, 1.3167) and blew up at 99.9 % of the limit shown.
@@ -2275,7 +2516,7 @@ static void testStabilityLimit() {
     for (int order : {2, 4, 6, 8, 10})
         for (double r : {0.999, 1.004}) {
             Simulation sim;
-            sim.userForceCPU = true;
+            sim.engine = Engine::Cpu;
             sim.p.fd_order = order;
             sim.p.sismo_ms = 4000; sim.p.speed_ms = 60; sim.p.sismo_only = true;
             sim.p.ship_speed_knots = 0; sim.p.expanding_box = false; sim.p.obs_enabled = false;
@@ -2621,7 +2862,7 @@ static void gpuSnapshots(const std::string& dir, float gain, bool minPhase, bool
     sim.p.dh = 1.0f;
     sim.p.gain = gain;
     if (minPhase) sim.p.wavelet = Wavelet::MinPhase;
-    sim.userForceCPU = forceCpu;
+    sim.engine = forceCpu ? Engine::Cpu : Engine::Gpu;
     sim.init(true);
     std::printf("engine: %s\n", sim.usingGpu() ? "GPU" : "CPU");
     sim.startMode(Mode::Trad);
@@ -2673,6 +2914,7 @@ int main(int argc, char** argv) {
         }
     }
     if (argc > 1 && std::string(argv[1]) == "--gpurecord") { testGpuRecordLength(haveGpu); return failures ? 1 : 0; }
+    const bool speedOnly = argc > 1 && std::string(argv[1]) == "--speed";
     if (argc > 1 && std::string(argv[1]) == "--gauge") { testResolutionGauge(); return failures ? 1 : 0; }
     if (argc > 1 && std::string(argv[1]) == "--line") { testLineExport(); testSegy(); testJson(); return failures ? 1 : 0; }
     if (argc > 1 && std::string(argv[1]) == "--colormaps") { testColormaps(); return failures ? 1 : 0; }
@@ -2727,7 +2969,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     // --part k/n: every n-th test, starting at the k-th (the parts are independent and can run at
-    // the same time). The benchmark needs the machine to itself.
+    // the same time). --speed: the tests that compare times. The benchmark needs the machine to itself.
     int part = 1, parts = 1;
     if (argc > 2 && std::string(argv[1]) == "--part" &&
         (std::sscanf(argv[2], "%d/%d", &part, &parts) != 2 || parts < 1 || part < 1 || part > parts)) {
@@ -2766,19 +3008,30 @@ int main(int argc, char** argv) {
         {"StabilityLimit", [&] { testStabilityLimit(); }},
         {"ResolutionGauge", [&] { testResolutionGauge(); }},
         {"GpuRecordLength", [&] { testGpuRecordLength(haveGpu); }},
+        {"GpuRecordsClo", [&] { testGpuRecordsClo(haveGpu); }},
+        {"EngineSwitch", [&] { testEngineSwitch(haveGpu); }},
         {"Segy", [&] { testSegy(); }},
         {"Json", [&] { testJson(); }},
     };
+    // They compare times and need the machine to themselves: not in a part
+    const std::vector<std::pair<const char*, std::function<void()>>> timed = {
+        {"EngineChoice", [&] { testEngineChoice(haveGpu); }},
+        {"RecordCopyCost", [&] { testRecordCopyCost(haveGpu); }},
+        {"CpuUnderLoad", [&] { testCpuUnderLoad(); }},
+    };
+    std::vector<std::pair<const char*, std::function<void()>>> run;
+    if (!speedOnly) for (size_t t = part - 1; t < tests.size(); t += parts) run.push_back(tests[t]);
+    if (parts == 1) run.insert(run.end(), timed.begin(), timed.end());
     std::string times;
-    int ran = 0;
-    for (size_t t = part - 1; t < tests.size(); t += parts, ran++) {
+    for (const auto& [name, test] : run) {
         const auto t0 = std::chrono::steady_clock::now();
-        tests[t].second();
+        test();
         char b[80];
-        std::snprintf(b, sizeof(b), "  %-28s %6.1f s\n", tests[t].first, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        std::snprintf(b, sizeof(b), "  %-28s %6.1f s\n", name, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
         times += b;
     }
-    std::printf("\n[times] part %d/%d: %d of %d tests\n%s", part, parts, ran, (int)tests.size(), times.c_str());
+    std::printf("\n[times] part %d/%d: %d of %d tests%s\n%s", part, parts, (int)run.size(), (int)(tests.size() + timed.size()),
+                parts > 1 ? " (the speed tests run on their own: --speed)" : "", times.c_str());
     if (doBench) bench(haveGpu);
     if (win) glfwDestroyWindow(win);
     glfwTerminate();

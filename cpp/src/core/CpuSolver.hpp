@@ -87,4 +87,5 @@ private:
     std::unique_ptr<std::atomic<int64_t>[]> prog_;   // per thread: step * (H + 1) + pressure front
     bool usePipeline_ = true, pipelined_ = true;
     static constexpr int kPipeRows = 8;
+    static constexpr double kSpinUs = 20;   // busy waiting before a thread sleeps
 };

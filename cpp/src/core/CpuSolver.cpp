@@ -294,9 +294,7 @@ void CpuSolver::setSismoSize(size_t n) { wait(); sismo_.assign(n, 0.0f); }
 void CpuSolver::clearSismo() { wait(); std::fill(sismo_.begin(), sismo_.end(), 0.0f); }
 void CpuSolver::clearPixels() { wait(); std::fill(pixels_.begin(), pixels_.end(), 0u); }
 
-void CpuSolver::wait() {
-    while (busy_.load(std::memory_order_acquire)) std::this_thread::yield();
-}
+void CpuSolver::wait() { busy_.wait(true, std::memory_order_acquire); }
 
 void CpuSolver::submit(const BatchJob& job) {
     wait();
@@ -363,8 +361,10 @@ void CpuSolver::workerMain(int t, uint64_t startGen) {
                 if ((bits & 0x7f800000u) == 0x7f800000u || std::fabs(row[i]) > 100000.0f) { unstable_ = true; break; }
             }
         }
-        if (remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1)
+        if (remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
             busy_.store(false, std::memory_order_release);
+            busy_.notify_all();
+        }
     }
 }
 
@@ -433,17 +433,28 @@ void CpuSolver::runPipelined(int t) {
     const int64_t stride = (int64_t)H + 1;
     ThreadStat& st = stats_[t];
 
-    auto publish = [&](int s, int front) { prog_[t].store((int64_t)s * stride + front, std::memory_order_release); };
+    auto publish = [&](int s, int front) {
+        prog_[t].store((int64_t)s * stride + front, std::memory_order_release);
+        prog_[t].notify_all();   // no system call when nobody sleeps on it
+    };
     auto waitFor = [&](int s, int rows) {   // step s-1 final on rows < rows
         if (s == 0) return;
         const int64_t need = (int64_t)(s - 1) * stride + std::min(rows, H);
         std::atomic<int64_t>& p = prog_[(s - 1) % T];
-        if (p.load(std::memory_order_acquire) >= need) return;
+        int64_t v = p.load(std::memory_order_acquire);
+        if (v >= need) return;
+        // The thread ahead is usually a few microseconds away: look again for kSpinUs, then sleep
+        // until it moves on. With other programs on the processor it may have lost its turn for
+        // milliseconds, and a thread that goes on spinning keeps the processor from it: that made
+        // the scheme 200 times slower with every logical processor busy, sleeping 1.1-2 times.
         const auto w0 = Clock::now();
-        int spins = 0;
-        while (p.load(std::memory_order_acquire) < need) {
-            _mm_pause();
-            if (++spins > 4000) { std::this_thread::yield(); spins = 0; }
+        for (bool spin = true; v < need; v = p.load(std::memory_order_acquire)) {
+            if (spin) {
+                for (int k = 0; k < 16; k++) _mm_pause();
+                spin = msSince(w0, Clock::now()) < kSpinUs * 1e-3;
+            } else {
+                p.wait(v, std::memory_order_acquire);
+            }
         }
         st.wait += msSince(w0, Clock::now());
     };

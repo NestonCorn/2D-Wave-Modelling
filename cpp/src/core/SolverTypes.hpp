@@ -115,4 +115,21 @@ struct BatchJob {
     const int* rowMax = nullptr;
 };
 
+// The stored samples a batch adds to: sample gy of every streamer trace of the block at `off`
+// and of every OBS trace. Only these are read back and copied after the batch, not the record.
+struct SampleRow { int gy; size_t off; bool operator==(const SampleRow&) const = default; };
+// rows: the distinct ones in order. rowOf (optional): the row each step adds to, -1 for none.
+inline void sampleRows(const BatchJob& J, std::vector<SampleRow>& rows, std::vector<int>* rowOf = nullptr) {
+    rows.clear();
+    if (rowOf) rowOf->assign(J.steps, -1);
+    for (int s = 0; s < J.steps; s++) {
+        const StepData& d = J.stepData[s];
+        const int gy = (int)d.gy_pix;
+        if (d.rec_valid < 0.5f || gy < 0 || gy >= J.sismoStride) continue;
+        const SampleRow r{gy, (size_t)d.sismo_off};
+        if (rows.empty() || !(rows.back() == r)) rows.push_back(r);
+        if (rowOf) (*rowOf)[s] = (int)rows.size() - 1;
+    }
+}
+
 struct ThreadStat { double compute = 0, wait = 0; };

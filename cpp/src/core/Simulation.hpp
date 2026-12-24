@@ -1,7 +1,9 @@
 #pragma once
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <future>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -20,7 +22,10 @@
 // source from cell to cell put a step into it at every cell crossing (grid-scale noise).
 struct Shot { bool main; double t0; double x; };
 
-enum class BadgeKind { Init, Gpu, ForcedCpu, Warning, Cpu };
+// Auto: the engine that is faster on this computer for the current grid (measured, see chooseEngine)
+enum class Engine { Auto, Gpu, Cpu };
+// What the engine badge shows. Cpu: the GPU cannot be used (reason says why)
+enum class BadgeKind { Init, Gpu, ForcedCpu, Warning, Cpu, AutoCpu };
 struct Badge {
     BadgeKind kind = BadgeKind::Init;
     std::string label;     // text after the icon
@@ -55,7 +60,7 @@ public:
     void startMode(Mode m);
     void stopMode();
     void togglePause();
-    void toggleComputeEngine();
+    void setEngine(Engine e);   // a running simulation starts again; Auto measures afresh
     void toggleSismoOnly() { p.sismo_only = !p.sismo_only; }
     void toggleExpandingBox() { p.expanding_box = !p.expanding_box; }
     void toggleFreeSurface();
@@ -211,7 +216,11 @@ public:
     double elapsedSec = 0;
 
     unsigned waveTex = 0;                // RGBA8 W_sim x H_sim
-    bool gpuReady = false, userForceCPU = false;
+    bool gpuReady = false;               // the GPU engine is in use
+    Engine engine = Engine::Auto;        // the choice; before init() set it directly, later with setEngine()
+    // Time of one frame's batch on this grid (ms), full grid. 0: not measured, or the GPU cannot run it
+    struct EngineSpeed { double cpuMs = 0, gpuMs = 0; Badge failed; };
+    EngineSpeed engineSpeed() const;
     Badge badge;
     std::vector<ThreadStat> threadStats; // EMA of per-thread compute/wait (CPU bars)
     int cpuThreads() const { return cpu_.threadCount(); }
@@ -228,7 +237,13 @@ private:
     bool boxFor(double t_sec, EikBox& out) const;
     void regridNow();
     void rebuildEngines();           // CPU pool + GPU (N_REC / N_OBS / grid changed)
-    void initGPU();
+    void initGPU();                  // GPU engine for the current grid -> gpuReady, badge
+    // Puts the engine to work that `engine` asks for. Auto on a grid not measured yet: measures
+    // both (~0.2 s, up to 1 s if they are close) if `measure`, else the choice waits for the
+    // measurement. The fields and recordings must be zero.
+    void chooseEngine(bool measure);
+    double measureEngine(bool gpu, double rival = 0);   // ms per frame; rival: the other engine's
+    std::array<int, 3> engineKey() const { return {gW_, gH_, p.fd_order}; }
     void updateCpml();
     void computeObsPositions();
     void fillModel();                // vsq, rho, material and layout for the current geology and grid
@@ -258,7 +273,6 @@ private:
     void beginLineShot();
     void lineIteration();
     void finishLine(bool ok, const std::string& why);
-    void checkInstabilityFromSismo();
     void setInstability();
 
     CpuSolver cpu_;
@@ -266,6 +280,8 @@ private:
     bool glAvailable_ = false, gpuCapable_ = false;
     std::string gpuRenderer_, gpuReason_;
     long long maxSsbo_ = 0;
+    std::map<std::array<int, 3>, EngineSpeed> speeds_;   // measured so far, by engineKey()
+    double unmeasuredSince_ = -1;    // idle on an unmeasured grid since (the slider may still move)
 
     std::vector<float> bx_, ax_, bz_, az_;
     GridModel modelVel_, modelRho_;
@@ -290,6 +306,7 @@ private:
         double dtPhy = 0;
         double sxShip = 0, sxSrc = 0;
         BatchJob job;
+        std::vector<SampleRow> rows;   // of the recordings that it adds to
     } inflight_;
     std::vector<StepData> stepData_;
     SourcePulse pulse_;              // injected source time function (rebuilt when wavelet / f change)

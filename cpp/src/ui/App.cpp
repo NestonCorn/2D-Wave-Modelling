@@ -160,17 +160,19 @@ void App::titleBar(ImVec2 o, ImVec2 size) {
         dl->AddText(fonts.ui, fonts.ui->FontSize, ImVec2(x, cy - fonts.ui->FontSize * 0.5f), col::text, m.c_str());
     }
 
-    // Compute engine (click to switch between GPU and CPU)
+    // Compute engine (click: automatic, GPU or CPU)
     const Badge& b = sim_.badge;
     std::string label;
     ImU32 dot = col::muted;
     switch (b.kind) {
         case BadgeKind::Gpu: label = "GPU: " + (b.label.empty() ? std::string("hazır") : b.label); dot = col::ok; break;
-        case BadgeKind::ForcedCpu: label = "CPU (elle seçildi)"; dot = col::data; break;
+        case BadgeKind::AutoCpu: label = "CPU"; dot = col::ok; break;
+        case BadgeKind::ForcedCpu: label = "CPU"; dot = col::data; break;
         case BadgeKind::Warning: label = b.label; dot = col::warn; break;
         case BadgeKind::Cpu: label = "CPU"; dot = col::warn; break;
-        default: label = "Başlatılıyor"; break;
+        default: label = "Motor seçilecek"; break;
     }
+    if (sim_.engine != Engine::Auto && (b.kind == BadgeKind::Gpu || b.kind == BadgeKind::ForcedCpu)) label += " (elle seçildi)";
     const ImVec2 ts = fonts.ui->CalcTextSizeA(fonts.ui->FontSize, FLT_MAX, 0, label.c_str());
     const float bw = ts.x + S(34), bh = S(28);
     const ImVec2 b0(o.x + size.x - S(14) - bw, cy - bh * 0.5f);
@@ -178,10 +180,28 @@ void App::titleBar(ImVec2 o, ImVec2 size) {
     ImGui::InvisibleButton("##engine", ImVec2(bw, bh));
     const bool hov = ImGui::IsItemHovered();
     std::string tip = b.reason.empty() ? std::string() : b.reason + "\n\n";
-    tip += "Tıklayınca hesaplama GPU ile CPU arasında değişir; çalışan simülasyon yeniden başlar.";
+    tip += "Hesaplama motorunu seçmek için tıklayın.";
     Tip(tip.c_str());
     if (hov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-    if (ImGui::IsItemClicked() && !sim_.lineActive()) sim_.toggleComputeEngine();
+    if (ImGui::IsItemClicked() && !sim_.lineActive()) ImGui::OpenPopup("##engineMenu");
+    ImGui::SetNextWindowPos(ImVec2(b0.x + bw, b0.y + bh + S(4)), ImGuiCond_Always, ImVec2(1.0f, 0.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(S(12), S(10)));
+    if (ImGui::BeginPopup("##engineMenu")) {
+        const Simulation::EngineSpeed sp = sim_.engineSpeed();
+        const auto option = [&](Engine e, const char* name, double ms) {
+            char t[96];
+            if (ms > 0) std::snprintf(t, sizeof(t), "%s (kare %.1f ms)", name, ms);
+            else std::snprintf(t, sizeof(t), "%s", name);
+            if (ImGui::MenuItem(t, nullptr, sim_.engine == e)) sim_.setEngine(e);
+        };
+        option(Engine::Auto, "Otomatik: hızlı olan", 0);
+        option(Engine::Gpu, "GPU", sp.gpuMs);
+        option(Engine::Cpu, "CPU", sp.cpuMs);
+        ImGui::Separator();
+        ImGui::TextColored(vec(col::muted), "Değiştirince çalışan simülasyon yeniden başlar.");
+        ImGui::EndPopup();
+    }
+    ImGui::PopStyleVar();
     dl->AddRectFilled(b0, ImVec2(b0.x + bw, b0.y + bh), hov ? col::deck : col::hull, S(4));
     dl->AddRect(b0, ImVec2(b0.x + bw, b0.y + bh), hov ? col::rail : col::bulkhead, S(4));
     dl->AddCircleFilled(ImVec2(b0.x + S(13), cy), S(3.5f), dot, 12);

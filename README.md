@@ -13,7 +13,7 @@ Tek ekranlık bir çalışma istasyonu düzeni:
 - **Komut çubuğu:** atış kipi (Geleneksel / SLO / CLO), başlat–duraklat (Boşluk tuşu), sıfırla, kayıt uzunluğu, canlı SEG-Y kaydı. Hat simülasyonu sürerken ilerleme ve durdurma düğmesi burada görünür.
 - **Parametre grupları:** soldaki ikon şeridinden bir grup seçilir, panel yalnız o grubu gösterir (kaynak ve dalgacık, ortam ve yeraltı modeli, saha geometrisi, OBS, sayısal çözüm, görünüm, hat simülasyonu, parametre dosyası). Seçili ikona yeniden tıklamak paneli gizler.
 - **Görünüm sekmeleri:** Model, Kayıtlar ve Yan yana (Ctrl+1 / 2 / 3). Yan yana görünümde üstte model ve dalga alanı, altta streamer ve OBS kayıtları; ayırıcılar sürüklenerek boyutlandırılır. Kayıtlarda wiggle ya da gri tonlu yoğunluk gösterimi, kübik ara değerleme, eksenlerde sürükleyerek kaydırma ve yakınlaştırma.
-- **Durum çubuğu:** ızgara, CFL oranı, 1000 m'de dalga bozulması, hesaplama motoru, atış sayısı. Başlık çubuğundaki GPU/CPU göstergesine tıklayınca motor değişir.
+- **Durum çubuğu:** ızgara, CFL oranı, 1000 m'de dalga bozulması, hesaplama motoru, atış sayısı. Başlık çubuğundaki gösterge kullanılan motoru yazar; tıklayınca otomatik, GPU ya da CPU seçilir.
 
 ## Özellikler
 
@@ -77,8 +77,10 @@ AMD Ryzen 5 3600 ve Radeon RX 5700 XT üzerinde, 10. derece türevle, `fdtd_test
 | 6000 × 2400 m, 2 m | 3001 × 1201 | ~380 | ~2 400 |
 | 25000 × 12000 m, 4 m | 6251 × 3001 | ~47 | ~400–480 |
 
+- **Motor seçimi:** program iki motoru o anki ızgarada kısaca ölçer (yaklaşık 0,2 s, süreler yakınsa 1 s'ye kadar) ve hızlısını kullanır; ızgara değişince yeniden ölçer. Hangisinin hızlı olduğu bilgisayara ve ızgaraya bağlıdır: Core Ultra 7 155U işlemcili bir dizüstünde varsayılan modelin bir karesi CPU'da yaklaşık 3 ms, tümleşik GPU'da 7–40 ms sürer (boştaki GPU tam hızına birkaç saniyede çıkar). Göstergenin ipucunda ölçülen süreler yazar; menüden **Otomatik** yeniden seçilirse ölçüm tekrarlanır.
+- **Kayıtlar:** her karede yalnızca yeni örnekler GPU'dan okunur ve kopyalanır; kayıt uzunluğu hızı etkilemez.
 - **GPU:** alan tamponları `glBufferStorage` ile GPU belleğinde tutulur, CPML yardımcı alanları yalnızca soğurucu katmanda okunur/yazılır, serbest yüzey basınç çekirdeğinde uygulanır.
-- **CPU:** AVX2/FMA ile 8 hücre birlikte işlenir; her satır sol CPML / iç bölge / sağ CPML olarak bölütlenir; iş parçacıkları dalga cephesi boru hattıyla (zaman bloklaması) adım başına bariyer olmadan çalışır ve sonuç bariyerli şemayla bit bit aynıdır.
+- **CPU:** AVX2/FMA ile 8 hücre birlikte işlenir; her satır sol CPML / iç bölge / sağ CPML olarak bölütlenir; iş parçacıkları dalga cephesi boru hattıyla (zaman bloklaması) adım başına bariyer olmadan çalışır ve sonuç bariyerli şemayla bit bit aynıdır. Birbirini bekleyen iş parçacıkları kısa bir süre sonra uyur; işlemci başka programlarla doluyken de motor çalışmayı sürdürür.
 
 ## Derleme
 
@@ -97,7 +99,7 @@ Program: `cpp/build/Release/SeismicFDTD.exe`
 cpp/build/Release/fdtd_tests.exe
 ```
 
-`--part k/n` testlerin n'de birini çalıştırır; parçalar birbirinden bağımsızdır, aynı anda çalıştırılabilir (`--part 1/4` … `--part 4/4`).
+`--part k/n` testlerin n'de birini çalıştırır; parçalar birbirinden bağımsızdır, aynı anda çalıştırılabilir (`--part 1/4` … `--part 4/4`). Süre karşılaştıran testler bunlara girmez, `--speed` ile tek başına çalıştırılır; seçeneksiz koşuda hepsi vardır.
 
 Başsız testler şunları denetler:
 
@@ -117,6 +119,7 @@ Başsız testler şunları denetler:
 - Hat simülasyonu (iz başlıkları, OBS su derinliği, atışların birbirinden bağımsızlığı, SLO ve CLO kayıtları, model görseli, model SEG-Y'sinin geri okunması, PDF raporu), SEG-Y düzeni ve JSON gidiş-dönüşü
 - Canlı SEG-Y kaydı: başlıklardaki kaynak ve alıcı konumları, CLO'da iki atışın ayrı OBS kayıtları; dosyadaki direkt dalganın varış zamanının 500 – 10000 ms kayıt uzunluğunda aynı kalması ve analitik çözümle karşılaştırılması
 - Atış sürerken değişen ayarların (13 ayar) kaydı bozmaması; SLO gecikmesinin ızgaradan bağımsız olması ve rastgele gecikmenin tekrarlanabilirliği
+- Hız (`--speed`): otomatik seçimin hızlı motoru bulması, kare süresinin kayıt uzunluğuna bağlı olmaması, bütün işlemci çekirdekleri doluyken CPU motorunun aşırı yavaşlamaması. Ayrıca çalışırken motor ve ızgara değiştirmenin kaydı etkilememesi, CLO'da iki kaydın GPU ve CPU'da aynı olması
 - Gösterilen zaman adımı sınırının hemen altının kararlı, hemen üstünün kararsız olması (her türev derecesinde); çözünürlük göstergesinin 1000 m sonra ölçülen bozulmayla karşılaştırılması
 
 `--bench` ile hız ölçümü de çalışır. `--scatter KLASÖR` eğimli bir görsel modelini, `--imagerun KLASÖR GÖRSEL GENİŞLİK DERİNLİK X0 X1 ATIŞ_X SÜRE GRİ=HIZ,… [flip,nofs,steps] [KOŞULAR]` kendi görselinizi düğümden okuma, hücre ortalaması (4 m ve 2 m) ve 1 m referans ızgarasıyla çalıştırıp kayıtları ve dalga alanlarını float32 olarak yazar. Ortam değişkenleri: `FDTD_PIPELINE=0` CPU zaman bloklamasını kapatır, `FDTD_TILE=64x4` GPU iş grubu boyutunu değiştirir.
