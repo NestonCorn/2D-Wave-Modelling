@@ -13,6 +13,8 @@
 #include <limits>
 #include <thread>
 #include "Cpml.hpp"
+#include "Dispersion.hpp"
+#include "FdCoef.hpp"
 #include "Material.hpp"
 #include "ParamsIO.hpp"
 #include "Colormap.hpp"
@@ -46,11 +48,19 @@ double physicalRamBytes() {
 const char* geoUpper(GeologyModel g) {
     return g == GeologyModel::Flat ? "FLAT" : g == GeologyModel::Fault ? "FAULT" : g == GeologyModel::Imported ? "IMPORTED" : "SALT";
 }
-// Sum of |FD coefficients| (CFL limit: v_n dt sqrt(2) sum <= 1)
-double cSum(int order) {
-    switch (order) { case 4: return 1.166; case 6: return 1.241; case 8: return 1.28; case 10: return 1.31; }
-    return 1.0;
+// Do two sets of settings make the same record? Grid, domain, cable length, receiver and OBS
+// spacing and the absorbing layer are not compared: their handlers rebuild the engines and
+// restart or stop the run. The shot interval counts from the next shot on.
+bool sameRecord(const SimParams& a, const SimParams& b, Mode mode) {
+    const bool twoShips = mode != Mode::Trad;
+    return a.fd_order == b.fd_order && a.dt == b.dt && a.wavelet == b.wavelet && a.freq == b.freq && a.amp == b.amp &&
+           a.cable_head_depth == b.cable_head_depth && a.cable_tail_depth == b.cable_tail_depth && a.source_depth == b.source_depth &&
+           a.ship_src_dist == b.ship_src_dist && a.src_rec_dist == b.src_rec_dist && a.ship_speed_knots == b.ship_speed_knots &&
+           a.geology == b.geology && a.cell_average == b.cell_average && a.smooth_boundaries == b.smooth_boundaries &&
+           a.sismo_ms == b.sismo_ms && a.free_surface == b.free_surface && (!twoShips || a.src_offset == b.src_offset) &&
+           (mode != Mode::SLO || (a.slo_delay_ms == b.slo_delay_ms && a.slo_dither_ms == b.slo_dither_ms));
 }
+constexpr double kKnot = 0.514444;   // m/s
 } // namespace
 
 Simulation::Simulation() = default;
@@ -125,11 +135,43 @@ void Simulation::regridNow() {
     instability = false;
     eik_.clear();
     if (!shots.empty()) eikDirty_ = true;
+    restart_ = mode != Mode::None;   // the running shot has lost its field and recordings
+}
+
+Simulation::RecordLayout Simulation::layoutFor(const SimParams& q) const {
+    RecordLayout r;
+    r.ms = q.sismo_ms;
+    r.dtMs = SCALE / 6.0 * q.dt;
+    r.steps = std::floor((q.sismo_ms * 6.0) / (SCALE * q.dt));
+    const double sampleMs = std::min(1.0, 1000.0 / (20.0 * std::max(0.1f, q.freq)));
+    r.perSample = std::max(1, (int)std::floor(sampleMs / r.dtMs + 1e-6));
+    // At most 128 MB of recordings (the storage buffer every OpenGL 4.3 driver allows): a long
+    // record of a cable with thousands of receivers takes coarser samples
+    const double traces = std::max(1, N_REC * 2 + N_OBS), maxSamples = std::floor(33554432.0 / traces);
+    r.perSample = std::max(r.perSample, (int)std::ceil(r.steps / std::max(1.0, maxSamples)));
+    r.samples = std::max(1, (int)std::ceil(r.steps / r.perSample));
+    return r;
+}
+
+void Simulation::layoutRecord() {
+    const RecordLayout r = layoutFor(p);
+    const size_t n = (size_t)(N_REC * 2 + N_OBS) * r.samples;
+    if (r == rec_ && sismo.size() == n) return;
+    waitInFlight(false);
+    rec_ = r;
+    sismo.assign(n, 0.0f);
+    cpu_.setSismoSize(n);
+    std::string err;
+    if (gpuReady && !gpu_.setSismoStride(r.samples, err)) {
+        gpuReady = false;
+        badge = {BadgeKind::Cpu, "", "GPU Başlatılamadı: " + err};
+    }
 }
 
 void Simulation::rebuildEngines() {
     waitInFlight(false);
-    const size_t sismoSize = (size_t)(N_REC * 2 + N_OBS) * kSismoStride;
+    rec_ = layoutFor(p);
+    const size_t sismoSize = (size_t)(N_REC * 2 + N_OBS) * rec_.samples;
     int hc = (int)std::thread::hardware_concurrency();
     if (hc <= 0) hc = 4;
     // The CPU engine runs the pipelined (temporally blocked) scheme: each thread advances its
@@ -178,12 +220,12 @@ void Simulation::initGPU() {
         gpu_.setMaterial(mat_);
         gpu_.setCpml(bx_, ax_, bz_, az_);
         gpu_.setObs(obsXg_, obsYg_);
-        if (gpu_.ensurePrograms(p.fd_order, err)) {
+        if (gpu_.setSismoStride(rec_.samples, err) && gpu_.ensurePrograms(p.fd_order, err)) {
             badge = {BadgeKind::Gpu, gpuRenderer_, "Hazır: Önceki OpenGL yapılandırması yeniden kullanılıyor."};
             gpuReady = true;
             return;
         }
-    } else if (gpu_.init(gW_, gH_, N_REC, N_OBS, err)) {
+    } else if (gpu_.init(gW_, gH_, N_REC, N_OBS, err, rec_.samples)) {
         gpu_.setMaterial(mat_);
         gpu_.setCpml(bx_, ax_, bz_, az_);
         gpu_.setObs(obsXg_, obsYg_);
@@ -432,7 +474,7 @@ bool Simulation::loadModel(GridModel vel, GridModel rhoModel, std::string& err) 
     OCEAN_Y = p.domain_H * 0.166;
     // Stability with the model's fastest velocity
     const double vmaxN = std::max(0.68, velRange_.second / kVelocityNorm);
-    const double dtMax = 1.0 / (vmaxN * std::sqrt(2.0) * cSum(p.fd_order));
+    const double dtMax = 1.0 / (vmaxN * std::sqrt(2.0) * fdCoefSum(p.fd_order));
     if (p.dt > 0.95 * dtMax) {
         const float old = p.dt;
         p.dt = (float)(std::floor(0.9 * dtMax * 100.0) / 100.0);
@@ -508,30 +550,70 @@ void Simulation::clearSismoAll() {
 // Modes
 // ══════════════════════════════════════════════════════════════════════════
 void Simulation::startMode(Mode m) {
-    glide_.active = false;
     elapsedSec = 0;
+    paused = false;
+    mode = lastMode = m;
+    accumulated_ = 0;
+    shotsMain = shotsSrc = 0;
+    waitInFlight(false);
+    if (!userForceCPU && !gpuReady) initGPU();
+    beginCycle(sxShip);
+}
+
+void Simulation::beginCycle(double shipX) {
     waitInFlight(false);
     pendingSteps_ = 0;
+    glide_.active = false;
     instability = false;
-    paused = false;
-    mode = m;
+    restart_ = false;
+    restartX_.reset();
+    sxShip = cycleShipX_ = shipX;
+    sxSrc = sxShip + p.src_offset;
     cycle_t = 0;
     simTime_ = 0;
-    accumulated_ = 0;
     shots.clear();
-    shotsMain = shotsSrc = 0;
-
-    if (!userForceCPU && !gpuReady) initGPU();
+    shotsBefore_[0] = shotsMain;
+    shotsBefore_[1] = shotsSrc;
+    segyShotSaved_ = false;
+    obsMain_.clear();
+    atShot_ = p;
+    layoutRecord();
+    switchStep_ = cycleSwitchStep();
     clearAllFields();
     clearSismoAll();
-    lastMode = m;
-
     fireShot(true, 0);
-    if (m == Mode::SLO) fireShot(false, 25);
+    if (mode == Mode::SLO) fireShot(false, sloDelayMs(line_.active ? line_.shot + 1 : shotsMain) / rec_.dtMs);
+}
+
+// A setting that shapes the record changed while it was being recorded: half of it would come
+// from the old and half from the new one. The shot starts again from the same place with the
+// new setting (from where the ship was put, if that is what changed) - or, if its record was
+// already complete, the next shot fires now.
+void Simulation::restartShot() {
+    const double end = (mode == Mode::CLO ? switchStep_ : 0.0) + rec_.steps;
+    double x = cycleShipX_;
+    if (cycle_t >= end) {
+        if (segyRecording_ && !segyShotSaved_) segySnapshotAndSave();
+        if (atShot_.ship_speed_knots > 0) x += p.shot_interval;
+    } else {
+        shotsMain = shotsBefore_[0];
+        shotsSrc = shotsBefore_[1];
+    }
+    beginCycle(restartX_.value_or(x));
+}
+
+double Simulation::sloDelayMs(int shot) const {
+    uint64_t z = (uint64_t)shot * 0x9E3779B97F4A7C15ull;   // splitmix64: the same sequence in every run
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    z ^= z >> 31;
+    return p.slo_delay_ms + p.slo_dither_ms * ((double)(z >> 11) / 9007199254740992.0);
 }
 
 void Simulation::stopMode() {
     glide_.active = false;
+    restart_ = false;
+    restartX_.reset();
     elapsedSec = 0;
     waitInFlight(false);
     pendingSteps_ = 0;
@@ -630,7 +712,11 @@ void Simulation::onReceiverSpacing(bool forceReset) {
 
 void Simulation::onShipX(double x) {
     waitInFlight(true);   // otherwise the running batch overwrites the new position when it completes
-    if (glide_.active) { glide_.fromX += x - sxShip; glide_.toX += x - sxShip; }   // the glide moves with the ship
+    if (glide_.active) {   // the glide moves with the ship
+        for (double* q : {&glide_.fromX, &glide_.toX, &cycleShipX_}) *q += x - sxShip;
+    } else if (mode != Mode::None) {
+        restartX_ = x;     // the cable would jump in the middle of the record
+    }
     sxShip = x;
     sxSrc = sxShip + p.src_offset;
 }
@@ -679,6 +765,11 @@ void Simulation::update(double now, double frameDt) {
         completeBatch();
     }
 
+    // Settings changed since the shot fired. While paused the record stays on screen as it is;
+    // the shot starts again when the run goes on.
+    if (mode == Mode::None) layoutRecord();   // idle: the empty panels follow the record length
+    else if (!line_.active && !paused && (restart_ || restartX_ || !sameRecord(p, atShot_, mode))) restartShot();
+
     if (line_.active && instability) {
         finishLine(false, "Simülasyon kararsızlaştı (sayısal patlama). Zaman katsayısını düşürüp yeniden deneyin");
         return;
@@ -725,13 +816,19 @@ void Simulation::loopIteration() {
     if (stepsD < 1) return;
     accumulated_ -= stepsD;
 
-    const double mps = p.ship_speed_knots * 0.514444;
-    const double cur_t_max = cloSwitchStep(mps);
+    const double mps = p.ship_speed_knots * kKnot;
+    const double cur_t_max = switchStep_;
     const double max_time = mode == Mode::CLO ? cur_t_max * 2 : cur_t_max;
-    const double T_sismo = std::floor((p.sismo_ms * 6.0) / (SCALE * p.dt));
+    const double T_sismo = rec_.steps;
 
     const bool is_shot2 = (mode == Mode::CLO && cycle_t >= cur_t_max);
     const double t_local = is_shot2 ? cycle_t - cur_t_max : cycle_t;
+
+    // CLO: both shots record onto the same OBS samples; keep the main shot's to tell them apart
+    if (mode == Mode::CLO && obsMain_.empty() && cycle_t >= std::min(T_sismo, cur_t_max)) {
+        const size_t o = (size_t)N_REC * 2 * rec_.samples;
+        obsMain_.assign(sismo.begin() + o, sismo.end());
+    }
 
     // Auto-save SEG-Y exactly when the recording length is reached. In CLO the save
     // waits for the second ship's record: the HTML saved after the first half only,
@@ -768,17 +865,10 @@ void Simulation::loopIteration() {
         }
     }
 
-    if (cycle_t >= max_time) {
-        cycle_t = std::fmod(cycle_t, max_time);
-        simTime_ = cycle_t * dt_phy;
-        shots.clear();
+    if (cycle_t >= max_time) {   // exactly max_time: no batch goes past it
         // Shot interval shorter than the recording length: save what we have first
         if (segyRecording_ && !segyShotSaved_) segySnapshotAndSave();
-        segyShotSaved_ = false;
-        clearAllFields();
-        clearSismoAll();
-        fireShot(true, 0);
-        if (mode == Mode::SLO) fireShot(false, 25);
+        beginCycle(sxShip);
     }
 
     // Never overshoot max_time in a single batch (no clear mid-propagation)
@@ -787,6 +877,10 @@ void Simulation::loopIteration() {
         stepsD -= overflow;
         accumulated_ += overflow;
         if (stepsD < 1) return;
+    }
+    if (mode == Mode::CLO && cycle_t < cur_t_max && cycle_t + stepsD > cur_t_max) {   // one record per batch
+        accumulated_ += cycle_t + stepsD - cur_t_max;
+        stepsD = cur_t_max - cycle_t;
     }
     if (stepsD > MAX_STEPS) {
         accumulated_ += stepsD - MAX_STEPS;
@@ -809,10 +903,10 @@ void Simulation::loopIteration() {
 
 void Simulation::submitBatch(int steps) {
     const double dt_phy = dtPhy();
-    const double mps = p.ship_speed_knots * 0.514444;
-    const double cur_t_max = cloSwitchStep(mps);
-    const double T_sismo = std::floor((p.sismo_ms * 6.0) / (SCALE * p.dt));
-    const int NS = sismoSamples(), KS = sismoStepsPerSample();
+    const double mps = p.ship_speed_knots * kKnot;
+    const double cur_t_max = switchStep_;
+    const double T_sismo = rec_.steps;
+    const int NS = rec_.samples, KS = rec_.perSample;
 
     boxFor(simTime_ + steps * dt_phy, batchBox_);
     const bool rowsValid = p.expanding_box && batchBox_.hasRows;
@@ -834,7 +928,9 @@ void Simulation::submitBatch(int steps) {
         sx += ship_step;
         sxs += ship_step;
         for (const Shot& sh : shots) {
-            const double elapsed = (cyc - sh.t0) * dt_phy;
+            // The step from cyc - 1 to cyc takes the source at its middle (as it takes the
+            // particle velocity): its value at the end sent every wave off half a step early
+            const double elapsed = (cyc - 0.5 - sh.t0) * dt_phy;
             const double val = pulse_(elapsed) * p.amp * p.dt * 0.4;
             const float si = (float)(sh.x / SCALE + padX_);   // fixed for the whole shot
             if (sh.main) { d.si0 = si; d.sj0 = (float)sj_srcF; d.val0 = (float)val; d.act0 = val != 0 ? 1.f : 0.f; }
@@ -850,7 +946,7 @@ void Simulation::submitBatch(int steps) {
             const double hi = std::min(T_sismo, (double)gy * KS + KS - 1.0);
             d.rec_w = (float)(1.0 / std::max(1.0, hi - lo + 1.0));
         }
-        d.sismo_off = shot2 ? (float)((size_t)N_REC * kSismoStride) : 0.f;
+        d.sismo_off = shot2 ? (float)((size_t)N_REC * rec_.samples) : 0.f;
         d.sxShip = (float)sx;
         d.ry_head = (float)(OCEAN_Y + p.cable_head_depth + padTM);   // receivers in solver-grid metres
         d.ry_tail = (float)(OCEAN_Y + p.cable_tail_depth + padTM);
@@ -868,7 +964,7 @@ void Simulation::submitBatch(int steps) {
     J.bymin = batchBox_.min_j; J.bymax = batchBox_.max_j;
     J.stepData = stepData_.data();
     J.probeRow = std::clamp(sj_src, 0, gH_ - 1);
-    J.N_REC = N_REC; J.N_OBS = N_OBS;
+    J.N_REC = N_REC; J.N_OBS = N_OBS; J.sismoStride = rec_.samples;
     J.cable_len = (float)receiverSpan();   // the receivers exactly receiver_spacing apart, from the head back
     J.SCALE = (float)SCALE;
     J.obsX = obsXg_.data(); J.obsY = obsYg_.data();
@@ -971,8 +1067,10 @@ void Simulation::fireShot(bool main, double delay) {
     if (main) shotsMain++;
     else shotsSrc++;
     // Where the source will be when it fires (the ship keeps moving through the delay)
-    const double x = (main ? sxShip : sxSrc) + delay * p.ship_speed_knots * 0.514444 * dtPhy() - p.ship_src_dist;
+    const double sailed = delay * p.ship_speed_knots * kKnot * dtPhy();
+    const double x = (main ? sxShip : sxSrc) + sailed - p.ship_src_dist;
     shots.push_back({main, cycle_t + delay, x});
+    fired_[main ? 0 : 1] = {x, sxShip + sailed - p.ship_src_dist - p.src_rec_dist, delay * dtPhy() * 1000.0};
     eikDirty_ = true;
 }
 
@@ -1026,15 +1124,35 @@ bool Simulation::boxFor(double t_sec, EikBox& out) const {
 bool Simulation::drawBox(EikBox& out) const { return boxFor(simTime_, out); }
 
 NumericalStatus Simulation::numericalStatus() const {
-    const double c_sum = cSum(p.fd_order);
-    int min_ppw = 12;
-    switch (p.fd_order) { case 4: min_ppw = 8; break; case 6: min_ppw = 6; break;
-                          case 8: min_ppw = 5; break; case 10: min_ppw = 4; break; }
+    StatusCache& c = status_;
+    const double dtMax = 1.0 / (vmaxNorm_ * std::sqrt(2.0) * fdCoefSum(p.fd_order));
+    if (c.order != p.fd_order || c.wavelet != p.wavelet || c.freq != p.freq || c.dt != p.dt || c.dh != SCALE || c.vmin != vminMs_ ||
+        c.vmax != vmaxNorm_) {
+        c.order = p.fd_order; c.wavelet = p.wavelet; c.freq = p.freq; c.dt = p.dt; c.dh = SCALE; c.vmin = vminMs_; c.vmax = vmaxNorm_;
+        auto distortion = [&](double dh, double dt) { return waveDistortion(p.wavelet, p.freq, vminMs_, dh, dt, p.fd_order, 1000.0); };
+        c.fTop = waveletTopFrequency(p.wavelet) * p.freq;
+        c.distortion = distortion(SCALE, p.dt);
+        c.dhSuggest = c.dtSuggest = 0;
+        double cheapest = 1e30;
+        for (int k = 2; 0.05 * k <= 0.9 * dtMax; k++) {
+            const double dt = 0.05 * k;
+            int lo = 0, hi = 17;   // half metres: lo is fine enough, hi is not (0 and 17: outside the range offered)
+            while (hi - lo > 1) {
+                const int mid = (lo + hi) / 2;
+                (distortion(0.5 * mid, dt) <= 0.05 ? lo : hi) = mid;
+            }
+            const double dh = 0.5 * lo, cost = lo ? 1.0 / (dh * dh * dh * dt) : 1e30;   // cells x time steps
+            if (cost < cheapest) { cheapest = cost; c.dhSuggest = dh; c.dtSuggest = dt; }
+        }
+    }
     NumericalStatus s;
-    s.dt_max = 1.0 / (vmaxNorm_ * std::sqrt(2.0) * c_sum);   // 1.04 / c_sum for the built-in models (salt 4080 m/s)
+    s.dt_max = dtMax;
     s.cfl_ratio = p.dt / s.dt_max;
-    s.ppw = (vminMs_ / p.freq) / SCALE;   // slowest velocity in the model (water 1500 m/s for the built-in ones)
-    s.min_ppw = min_ppw;
+    s.fTop = c.fTop;
+    s.ppw = vminMs_ / c.fTop / SCALE;   // slowest velocity in the model (water 1500 m/s for the built-in ones)
+    s.distortion = c.distortion;
+    s.dhSuggest = c.dhSuggest;
+    s.dtSuggest = c.dtSuggest;
     return s;
 }
 
@@ -1078,68 +1196,81 @@ const std::string& Simulation::segyButtonLabel(double now) {
     return idle;
 }
 
+std::vector<float> Simulation::gatherSamples(bool srcVessel, bool obs) const {
+    const int stride = rec_.samples, targetSamples = std::max(1, rec_.ms);   // 1 ms sample interval
+    auto resample = [&](const float* d, int nTraces) {
+        return resampleGather(d, 0, nTraces, stride, rec_.samples, rec_.firstMs(), rec_.sampleMs(), targetSamples);
+    };
+    if (!obs) return resample(sismo.data() + (srcVessel ? (size_t)N_REC * stride : 0), N_REC);
+    // OBS: the CLO source vessel's shot is what was added since the end of the main record
+    std::vector<float> d(sismo.begin() + (size_t)N_REC * 2 * stride, sismo.end());
+    if (obsMain_.size() == d.size()) {
+        if (!srcVessel) d = obsMain_;
+        else for (size_t i = 0; i < d.size(); i++) d[i] -= obsMain_[i];
+    }
+    return resample(d.data(), N_OBS);
+}
+
+SegySpec Simulation::gatherSpec(bool srcVessel, bool obs) const {
+    const SimParams& q = atShot_;   // what the shot was fired with
+    const Fired& f = fired_[srcVessel ? 1 : 0];
+    SegySpec s;
+    s.nSamples = std::max(1, rec_.ms);
+    s.dtMicros = 1000;
+    s.nTraces = obs ? N_OBS : N_REC;
+    s.sourceX = f.srcX;
+    s.sourceDepth = q.source_depth; s.fd_order = q.fd_order; s.freq = q.freq; s.SCALE = SCALE;
+    s.domainW = q.domain_W; s.domainH = q.domain_H; s.geology = geoUpper(q.geology);
+    s.waterDepth = seafloorBelowSurface(f.srcX);
+    if (mode == Mode::SLO) {
+        char b[80];
+        std::snprintf(b, sizeof(b), "SOURCE VESSEL FIRED %.3f MS LATER AT X %.2fm (SAME RECORD)", fired_[1].delayMs, fired_[1].srcX);
+        s.note = b;
+    }
+    if (obs) {
+        const double sp = q.obs_spacing;
+        s.receiver = [this, sp](int i) {
+            const double rx = (i + 1) * sp;
+            return SegyReceiver{rx, 0.0, seafloorBelowSurface(rx)};
+        };
+    } else {
+        const double tailX = f.headX - receiverSpan(), tail = q.cable_tail_depth, headD = q.cable_head_depth;
+        const double step = q.receiver_spacing;
+        const int n = N_REC;
+        s.receiver = [=](int i) {
+            return SegyReceiver{tailX + i * step, 0.0, tail + (headD - tail) * (n > 1 ? (double)i / (n - 1) : 0.0)};
+        };
+    }
+    return s;
+}
+
 void Simulation::segySnapshotAndSave() {
     if (!segyRecording_ || sismo.empty()) return;
     const int sn = ++segyShotNum_;
-    const int targetSamples = std::max(1, p.sismo_ms);   // 1.0 ms sample rate
-    const int dtMicros = 1000;
-    const std::string modeLabel = mode == Mode::CLO ? "CLO" : mode == Mode::SLO ? "SLO" : "NONE";
-
-    const int ns = sismoSamples();
-    auto snap1 = resampleGather(sismo.data(), 0, N_REC, kSismoStride, ns, targetSamples);
-    auto snap2 = resampleGather(sismo.data(), (size_t)N_REC * kSismoStride, N_REC, kSismoStride, ns, targetSamples);
-    auto snapO = resampleGather(sismo.data(), (size_t)N_REC * 2 * kSismoStride, N_OBS, kSismoStride, ns, targetSamples);
-    auto anyNonZero = [](const std::vector<float>& v) {
-        return std::any_of(v.begin(), v.end(), [](float x) { return x != 0.0f; });
-    };
-
-    SegySpec base;
-    base.nSamples = targetSamples; base.dtMicros = dtMicros; base.shotNum = sn; base.modeLabel = modeLabel;
-    base.sourceDepth = p.source_depth; base.fd_order = p.fd_order; base.freq = p.freq; base.SCALE = SCALE;
-    base.domainW = p.domain_W; base.domainH = p.domain_H; base.oceanY = OCEAN_Y; base.geology = geoUpper(p.geology);
-
-    const double head_x = sxShip - p.ship_src_dist - p.src_rec_dist;
-    const double cable = receiverSpan(), tail = p.cable_tail_depth, headD = p.cable_head_depth;
-    const int nrec = N_REC;
-    auto streamerRx = [=](int i) {
-        double n = nrec > 1 ? (double)i / (nrec - 1) : 0.0;
-        return SegyReceiver{head_x - cable + i * (nrec > 1 ? cable / (nrec - 1) : 0.0), 0.0, tail + (headD - tail) * n};
-    };
-
-    char num[8];
-    std::snprintf(num, sizeof(num), "%04d", sn);
-    struct OutFile { std::string name; std::vector<uint8_t> data; };
-    std::vector<OutFile> files;
-    if (anyNonZero(snap1)) {
-        SegySpec s = base;
-        s.traces = snap1.data(); s.nTraces = N_REC; s.label = "MAIN STREAMER";
-        s.sourceX = sxShip - p.ship_src_dist; s.receiver = streamerRx;
-        files.push_back({std::string("shot_") + num + "_streamer_main.segy", buildSegy(s)});
+    const bool clo = mode == Mode::CLO;
+    struct OutFile { bool srcVessel, obs; const char *label, *suffix; };
+    const OutFile outs[] = {{false, false, "MAIN STREAMER", "streamer_main"},
+                            {true, false, "SOURCE STREAMER (CLO)", "streamer_src"},
+                            {false, true, "OBS GATHER", "obs"},
+                            {true, true, "OBS GATHER, SOURCE VESSEL SHOT (CLO)", "obs_src"}};
+    bool any = false;
+    for (const OutFile& o : outs) {
+        if ((o.srcVessel && !clo) || (o.obs && !p.obs_enabled)) continue;
+        const std::vector<float> d = gatherSamples(o.srcVessel, o.obs);
+        if (std::all_of(d.begin(), d.end(), [](float x) { return x == 0.0f; })) continue;
+        SegySpec s = gatherSpec(o.srcVessel, o.obs);
+        s.traces = d.data();
+        s.shotNum = sn;
+        s.label = o.label;
+        s.modeLabel = clo ? "CLO" : mode == Mode::SLO ? "SLO" : "TRAD";
+        const std::vector<uint8_t> bytes = buildSegy(s);
+        char name[64];
+        std::snprintf(name, sizeof(name), "shot_%04d_%s.segy", sn, o.suffix);
+        std::ofstream f(fs::u8path(segyDir_) / name, std::ios::binary);
+        if (f) f.write((const char*)bytes.data(), (std::streamsize)bytes.size());
+        any = true;
     }
-    if (anyNonZero(snap2)) {
-        SegySpec s = base;
-        s.traces = snap2.data(); s.nTraces = N_REC; s.label = "SOURCE STREAMER (CLO)";
-        s.sourceX = sxSrc - p.ship_src_dist; s.receiver = streamerRx;
-        files.push_back({std::string("shot_") + num + "_streamer_src.segy", buildSegy(s)});
-    }
-    if (p.obs_enabled && anyNonZero(snapO)) {
-        SegySpec s = base;
-        s.traces = snapO.data(); s.nTraces = N_OBS; s.label = "OBS GATHER";
-        s.sourceX = (sxShip + sxSrc) / 2;
-        const double sp = p.obs_spacing;
-        s.receiver = [this, sp](int i) {
-            double rx = (i + 1) * sp;
-            return SegyReceiver{rx, 0.0, seafloorBelowSurface(rx)};
-        };
-        files.push_back({std::string("shot_") + num + "_obs.segy", buildSegy(s)});
-    }
-    if (files.empty()) return;
-
-    for (const auto& f : files) {
-        std::ofstream o(fs::u8path(segyDir_) / f.name, std::ios::binary);
-        if (o) o.write((const char*)f.data.data(), (std::streamsize)f.data.size());
-    }
-    segyLabel_ = "🔴 Kayıt Aktif  |  " + std::to_string(sn) + ". Atış ✓";
+    if (any) segyLabel_ = "🔴 Kayıt Aktif  |  " + std::to_string(sn) + ". Atış ✓";
 }
 
 // ══════════════════════════════════════════════════════════════════════════
@@ -1182,6 +1313,8 @@ bool Simulation::startLine(const LineSettings& s, std::string& err) {
     line_.shot = 0;
     line_.savedShipX = sxShip;
     line_.active = true;
+    if (mode != Mode::None) stopMode();
+    layoutRecord();      // the report below needs the record's length in steps
     writeLineExtras();   // model image, model SEG-Y and the PDF report
     beginLineShot();
     return true;
@@ -1201,10 +1334,12 @@ double Simulation::lineProgress() const {
     return std::clamp((line_.shot + std::min(1.0, cycle_t / total)) / line_.n, 0.0, 1.0);
 }
 
-double Simulation::cloSwitchStep(double mps) const {
-    // A line records the source vessel right after the main record; the live loop fires it
-    // when the ship has sailed one shot interval.
-    if (line_.active) return sismoSteps();
+// Step of the cycle at which the ship has sailed one shot interval: the next shot (Trad, SLO)
+// or the source vessel's (CLO) is due. A line records the source vessel right after the main
+// record instead.
+double Simulation::cycleSwitchStep() const {
+    if (line_.active) return rec_.steps;
+    const double mps = p.ship_speed_knots * kKnot;
     return mps > 0 ? std::floor((p.shot_interval * 6000.0) / (mps * SCALE * p.dt)) : std::numeric_limits<double>::infinity();
 }
 
@@ -1212,10 +1347,7 @@ void Simulation::beginLineShot() {
     const double srcX = line_.firstX + line_.shot * line_.interval;
     waitInFlight(false);
     sxShip = srcX + p.ship_src_dist;   // the source hangs ship_src_dist behind the ship
-    sxSrc = sxShip + p.src_offset;
     line_.phase = 0;
-    line_.shotShipX = sxShip;
-    line_.obsMain.clear();
     startMode(line_.mode);             // quiet wavefield, empty sismogram, fires the shot(s)
 }
 
@@ -1227,10 +1359,8 @@ void Simulation::lineIteration() {
         // adds onto the same OBS samples), then record the source vessel's shot
         std::string err;
         if (!appendLineGathers(false, err)) { finishLine(false, err); return; }
-        const size_t o = (size_t)N_REC * 2 * kSismoStride;
-        line_.obsMain.assign(sismo.begin() + o, sismo.begin() + o + (size_t)N_OBS * kSismoStride);
+        obsMain_.assign(sismo.begin() + (size_t)N_REC * 2 * rec_.samples, sismo.end());
         line_.phase = 1;
-        line_.shotShipX = sxShip;
     }
     const double end = clo ? 2 * T : T;
     if (cycle_t >= end) {   // record complete (the last batch has been applied)
@@ -1255,64 +1385,27 @@ void Simulation::lineIteration() {
 // One record of the current station. srcVessel: the CLO source vessel's record (streamer
 // slot 1, OBS = everything recorded minus the main record's gather).
 bool Simulation::appendLineGathers(bool srcVessel, std::string& err) {
-    const int sn = line_.shot + 1;
-    const int targetSamples = std::max(1, p.sismo_ms);   // 1.0 ms sample rate, as the live export
-    const int ns = sismoSamples();
-    auto snapS = resampleGather(sismo.data(), srcVessel ? (size_t)N_REC * kSismoStride : 0, N_REC, kSismoStride, ns, targetSamples);
-
-    // Source of this record: where it fired (the ship has moved on since)
-    double srcX = line_.firstX + line_.shot * line_.interval;
-    for (const Shot& sh : shots)
-        if (sh.main == !srcVessel) { srcX = sh.x; break; }
     const char* kind = line_.mode == Mode::CLO ? "CLO" : line_.mode == Mode::SLO ? "SLO" : "TRAD";
-
-    SegySpec base;
-    base.nSamples = targetSamples; base.dtMicros = 1000; base.shotNum = sn; base.modeLabel = std::string("LINE ") + kind;
-    base.sourceDepth = p.source_depth; base.fd_order = p.fd_order; base.freq = p.freq; base.SCALE = SCALE;
-    base.domainW = p.domain_W; base.domainH = p.domain_H; base.oceanY = OCEAN_Y; base.geology = geoUpper(p.geology);
-    base.sourceX = srcX;
-
     char note[200];
     std::snprintf(note, sizeof(note), "%d SHOTS  FIRST SOURCE X %.1fm  INTERVAL %.2fm  MODE %s  SPEED %.1fKN", line_.n,
                   line_.firstX, line_.interval, kind, p.ship_speed_knots);
-    const std::string base_dir = line_.dir;
-
-    {   // streamer, at its position when the shot fired
-        const double head_x = line_.shotShipX - p.ship_src_dist - p.src_rec_dist;
-        const double cable = receiverSpan(), tail = p.cable_tail_depth, headD = p.cable_head_depth;
-        const int nrec = N_REC;
-        SegySpec s = base;
-        s.traces = snapS.data(); s.nTraces = N_REC; s.label = srcVessel ? "STREAMER (SOURCE VESSEL SHOT)" : "STREAMER";
-        s.receiver = [=](int i) {
-            double n = nrec > 1 ? (double)i / (nrec - 1) : 0.0;
-            return SegyReceiver{head_x - cable + i * (nrec > 1 ? cable / (nrec - 1) : 0.0), 0.0, tail + (headD - tail) * n};
-        };
-        SegyLineWriter& w = srcVessel ? line_.streamerSrc : line_.streamer;
+    auto append = [&](SegyLineWriter& w, bool obs, const char* label, const char* file) {
+        const std::vector<float> d = gatherSamples(srcVessel, obs);
+        SegySpec s = gatherSpec(srcVessel, obs);
+        s.traces = d.data();
+        s.shotNum = line_.shot + 1;
+        s.label = label;
+        s.modeLabel = std::string("LINE ") + kind;
+        if (line_.mode == Mode::SLO) s.note = "SOURCE VESSEL FIRING TIMES AND POSITIONS IN line_slo_shots.csv";
         if (!w.isOpen()) {
-            const std::u8string u = (fs::u8path(base_dir) / (srcVessel ? "line_streamer_src.segy" : "line_streamer.segy")).u8string();
+            const std::u8string u = (fs::u8path(line_.dir) / file).u8string();
             if (!w.open(std::string(u.begin(), u.end()), s, note, err)) return false;
         }
-        if (!w.append(s, err)) return false;
-    }
-    if (p.obs_enabled && N_OBS > 0) {
-        const size_t o = (size_t)N_REC * 2 * kSismoStride;
-        std::vector<float> obs(sismo.begin() + o, sismo.begin() + o + (size_t)N_OBS * kSismoStride);
-        if (srcVessel && line_.obsMain.size() == obs.size())
-            for (size_t i = 0; i < obs.size(); i++) obs[i] -= line_.obsMain[i];
-        auto snapO = resampleGather(obs.data(), 0, N_OBS, kSismoStride, ns, targetSamples);
-        SegySpec s = base;
-        s.traces = snapO.data(); s.nTraces = N_OBS; s.label = srcVessel ? "OBS (SOURCE VESSEL SHOT)" : "OBS";
-        const double sp = p.obs_spacing;
-        s.receiver = [this, sp](int i) {
-            double rx = (i + 1) * sp;
-            return SegyReceiver{rx, 0.0, seafloorBelowSurface(rx)};
-        };
-        if (!line_.obs.isOpen()) {
-            const std::u8string u = (fs::u8path(base_dir) / "line_obs.segy").u8string();
-            if (!line_.obs.open(std::string(u.begin(), u.end()), s, note, err)) return false;
-        }
-        if (!line_.obs.append(s, err)) return false;
-    }
+        return w.append(s, err);
+    };
+    if (!append(srcVessel ? line_.streamerSrc : line_.streamer, false, srcVessel ? "STREAMER (SOURCE VESSEL SHOT)" : "STREAMER",
+                srcVessel ? "line_streamer_src.segy" : "line_streamer.segy")) return false;
+    if (p.obs_enabled && N_OBS > 0) return append(line_.obs, true, srcVessel ? "OBS (SOURCE VESSEL SHOT)" : "OBS", "line_obs.segy");
     return true;
 }
 
@@ -1364,6 +1457,8 @@ bool Simulation::applyConfigJson(const std::string& text, std::string& err) {
     np.gain = std::clamp(np.gain, 1.0f, 100.0f);
     np.speed_ms = std::clamp(np.speed_ms, 1.0f, 250.0f);
     np.sismo_ms = std::clamp(np.sismo_ms, 500, 10000);
+    np.slo_delay_ms = std::clamp(np.slo_delay_ms, 0.0f, 1000.0f);
+    np.slo_dither_ms = std::clamp(np.slo_dither_ms, 0.0f, 1000.0f);
 
     stopMode();
     p = np;
@@ -1414,7 +1509,7 @@ void Simulation::writeLineExtras() {
                                                                                      : geoNames[std::clamp((int)p.geology, 0, 3)];
     const bool twoShips = line_.mode != Mode::Trad;
     const char* modeName = line_.mode == Mode::CLO ? "CLO (ardışık)" : line_.mode == Mode::SLO ? "SLO (eşzamanlı)" : "Geleneksel";
-    const double mps = p.ship_speed_knots * 0.514444;
+    const double mps = p.ship_speed_knots * kKnot;
     const double lastX = line_.firstX + (line_.n - 1) * line_.interval;
     char b[256];
     auto fmt = [&](const char* f, auto... a) { std::snprintf(b, sizeof(b), f, a...); return std::string(b); };
@@ -1441,11 +1536,16 @@ void Simulation::writeLineExtras() {
     mp.subtitle = fmt("%.0f × %.0f m, ızgara %g m  ·  hat: %d atış, %.0f – %.0f m, %s", (nx - 1) * SCALE, (nz - 1) * SCALE, SCALE,
                       line_.n, line_.firstX, lastX, modeName);
     mp.sourceDepth = p.source_depth;
+    std::string sloCsv = "shot,main_source_x_m,vessel_source_x_m,vessel_delay_ms\n";
     for (int k = 0; k < line_.n; k++) {
         const double x = line_.firstX + k * line_.interval;
         mp.shotsMain.push_back(x);
         // Where the source vessel fires: src_offset ahead, plus what the ship sails until then
-        if (line_.mode == Mode::SLO) mp.shotsSrc.push_back(x + p.src_offset + 25 * dtPhy() * mps);
+        if (line_.mode == Mode::SLO) {
+            const double ms = sloDelayMs(k + 1), sx = x + p.src_offset + ms / 1000.0 * mps;
+            mp.shotsSrc.push_back(sx);
+            sloCsv += fmt("%d,%.3f,%.3f,%.4f\n", k + 1, x, sx, ms);
+        }
         if (line_.mode == Mode::CLO) mp.shotsSrc.push_back(x + p.src_offset + sismoSteps() * dtPhy() * mps);
     }
     mp.cable = true;
@@ -1463,6 +1563,8 @@ void Simulation::writeLineExtras() {
     const bool haveImg = report::renderModel(mp, img, err);
     if (!haveImg || !report::writePng(u8(dir / "model_velocity.png"), img, err))
         problems.push_back("model_velocity.png");
+
+    if (line_.mode == Mode::SLO && !writeTextFile(u8(dir / "line_slo_shots.csv"), sloCsv)) problems.push_back("line_slo_shots.csv");
 
     // ── PDF ──
     report::Document doc;
@@ -1489,6 +1591,9 @@ void Simulation::writeLineExtras() {
                  {"Gemi hızı", fmt("%.1f knot (%.2f m/s)", p.ship_speed_knots, mps)},
                  {"Geminin bir kayıtta aldığı yol", fmt("%.1f m", mps * p.sismo_ms / 1000.0 * (line_.mode == Mode::CLO ? 2 : 1))}};
     if (twoShips) line.rows.push_back({"Kaynak gemisi (ana kaynağın önünde)", fmt("%g m", p.src_offset)});
+    if (line_.mode == Mode::SLO)
+        line.rows.push_back({"Kaynak gemisinin gecikmesi", p.slo_dither_ms > 0 ? fmt("%g ms + 0 – %g ms rastgele", p.slo_delay_ms, p.slo_dither_ms)
+                                                                              : fmt("%g ms", p.slo_delay_ms)});
     report::Section rec{"Kayıt", {}};
     rec.rows = {{"Kayıt uzunluğu", fmt("%d ms", p.sismo_ms)},
                 {"SEG-Y örnek aralığı", "1 ms"},
@@ -1527,12 +1632,14 @@ void Simulation::writeLineExtras() {
                 {"Soğurucu sınır", fmt("%d hücre", p.npml)},
                 {"Genişleyen hesap kutusu", p.expanding_box ? "açık" : "kapalı"},
                 {"CFL oranı", fmt("%%%d (sınır katsayı %.2f)", (int)std::lround(ns.cfl_ratio * 100), ns.dt_max)},
-                {"Dalga boyu başına nokta", fmt("%.1f (en az %d)", ns.ppw, ns.min_ppw)},
+                {"En kısa dalga boyunda nokta", fmt("%.1f (%.0f Hz'de)", ns.ppw, ns.fTop)},
+                {"1000 m'de dalga bozulması", fmt("%%%.1f", ns.distortion * 100)},
                 {"Hesaplama motoru", usingGpu() ? "GPU" : "CPU"}};
     report::Section files{"Klasördeki dosyalar", {}};
     files.rows = {{"line_streamer.segy", "ana gemi streamer kayıtları, her atış bir ensemble"}};
     if (line_.mode == Mode::CLO) files.rows.push_back({"line_streamer_src.segy", "kaynak gemisi atışlarının streamer kayıtları"});
     if (p.obs_enabled) files.rows.push_back({"line_obs.segy", "OBS kayıtları"});
+    if (line_.mode == Mode::SLO) files.rows.push_back({"line_slo_shots.csv", "her atışta iki kaynağın konumu ve gecikme (ms)"});
     files.rows.push_back({"model_velocity.segy", "hız modeli, her iz bir sütun, örnek aralığı dz (mm)"});
     files.rows.push_back({"model_velocity.png", "hız modeli ve hat geometrisi görseli"});
     files.rows.push_back({"line_report.pdf", "bu rapor"});

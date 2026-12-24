@@ -13,7 +13,7 @@ Tek ekranlık bir çalışma istasyonu düzeni:
 - **Komut çubuğu:** atış kipi (Geleneksel / SLO / CLO), başlat–duraklat (Boşluk tuşu), sıfırla, kayıt uzunluğu, canlı SEG-Y kaydı. Hat simülasyonu sürerken ilerleme ve durdurma düğmesi burada görünür.
 - **Parametre grupları:** soldaki ikon şeridinden bir grup seçilir, panel yalnız o grubu gösterir (kaynak ve dalgacık, ortam ve yeraltı modeli, saha geometrisi, OBS, sayısal çözüm, görünüm, hat simülasyonu, parametre dosyası). Seçili ikona yeniden tıklamak paneli gizler.
 - **Görünüm sekmeleri:** Model, Kayıtlar ve Yan yana (Ctrl+1 / 2 / 3). Yan yana görünümde üstte model ve dalga alanı, altta streamer ve OBS kayıtları; ayırıcılar sürüklenerek boyutlandırılır. Kayıtlarda wiggle ya da gri tonlu yoğunluk gösterimi, kübik ara değerleme, eksenlerde sürükleyerek kaydırma ve yakınlaştırma.
-- **Durum çubuğu:** ızgara, CFL oranı, dalga boyu başına nokta, hesaplama motoru, atış sayısı. Başlık çubuğundaki GPU/CPU göstergesine tıklayınca motor değişir.
+- **Durum çubuğu:** ızgara, CFL oranı, 1000 m'de dalga bozulması, hesaplama motoru, atış sayısı. Başlık çubuğundaki GPU/CPU göstergesine tıklayınca motor değişir.
 
 ## Özellikler
 
@@ -22,7 +22,8 @@ Tek ekranlık bir çalışma istasyonu düzeni:
 - CPML soğurucu sınırlar (Komatitsch & Martin, 2007) modelin dışında: çözücü ızgarası modelin her yanına soğurucu kalınlığında hücre ekler, model kenarları bu hücrelere uzatılır; modelin hiçbir kısmı soğurucu bölgede kalmaz. Sönümleme modelin en yüksek hızına göre ayarlanır
 - Deniz yüzeyi yansıması (Dirichlet serbest yüzey) açılıp kapatılabilir; kapalıyken üstte de CPML
 - Eikonal tabanlı genişleyen hesap kutusu: yalnızca dalganın ulaştığı bölge hesaplanır
-- CFL kararlılık ve dalga boyu başına nokta göstergeleri; yüklenen model kararlılık sınırını aşarsa zaman adımı kendiliğinden düşürülür
+- CFL kararlılık göstergesi; yüklenen model kararlılık sınırını aşarsa zaman adımı kendiliğinden düşürülür
+- Çözünürlük göstergesi: ızgaranın ve zaman adımının, en yavaş ortamda 1000 m giden dalganın şeklini yüzde kaç bozduğu (%5'e kadar iyi, %25'in üstü kötü), dalgacığın en yüksek frekansında (Ricker'da baskın frekansın yaklaşık 2,4 katı) dalga boyuna düşen nokta sayısı ve bozulmayı %5'in altında tutan en ucuz ızgara aralığı ile zaman katsayısı. Örnek: 50 Hz Ricker, 4 m ızgara ve 0,5 katsayıda bozulma %20; 3,5 m ve 0,25 katsayıda %5
 
 **Yeraltı modeli**
 - Hazır modeller: düz katmanlar, fay, tuz domu
@@ -53,14 +54,17 @@ Tek ekranlık bir çalışma istasyonu düzeni:
 - Kayıt bitince sonraki atışa geçiş (varsayılan açık): kayıt uzunluğu dolunca gemi kalan yolu kısa bir geçişle kat eder ve yeni atış hemen başlar; atış konumları ve kayıtlar gerçek hızla gitmekle aynıdır
 - Alıcılar ızgaraya yuvarlanmaz: yatayda 12 noktalı Kaiser pencereli sinc, düşeyde doğrusal ara değerlemeyle okunur
 - Mesafeler ondalıklı girilebilir (virgül ya da nokta: 12,5 ya da 12.5); alıcı grup aralığı da 1 – 100 m arasında serbestçe girilir ve alıcılar kablonun başından tam bu aralıkla dizilir
-- Her iz 4096 örneğe kadar saklanır (4000 ms kayıtta 1 ms örnek aralığı)
-- Canlı SEG-Y Rev1 kaydı (her atış ayrı dosya), parametrelerin JSON olarak kaydedilip yüklenmesi
+- SLO'da kaynak gemisinin gecikmesi ms olarak girilir (varsayılan 10 ms); istenirse her atışta buna 0 ile girilen değer arasında rastgele bir süre eklenir. Atışların gecikmeleri her çalıştırmada aynıdır
+- Kayıt örnekleri en çok 1 ms (ve baskın periyodun 1/20'si) aralıklıdır; kayıt uzunluğu varış zamanını ve genliği değiştirmez. Çok uzun kablo ve kayıtlarda (128 MB'ı aşınca) örnekler seyrekleşir
+- Kaydı etkileyen bir ayar atış sürerken değişirse atış aynı yerden baştan başlar; bir kayıtta iki ayrı ayar karışmaz. Atış aralığı sonraki atıştan itibaren geçerlidir
+- Canlı SEG-Y Rev1 kaydı (her atış ayrı dosya; CLO'da iki atışın streamer ve OBS kayıtları ayrı: `shot_NNNN_streamer_main`, `_streamer_src`, `_obs`, `_obs_src`), parametrelerin JSON olarak kaydedilip yüklenmesi
+- SEG-Y başlıklarında kaynak ve alıcılar atış anındaki konumlarıyla, santimetre hassasiyetinde yazılır (koordinat ve derinlik ölçeği −100)
 
 **Hat simülasyonu**
 - Panelde yalnız atış sayısı girilir; ilk atış ana kaynağın konumunda, atışlar saha geometrisindeki atış aralığıyla dizilir. Öteki bütün ayarlar (kip, gemi hızı, dalgacık, model, geometri, sayısal çözüm) ilgili gruplardan alınır ve panelin altında özetlenir
-- Seçili atış kipiyle çalışır: Geleneksel tek kaynak; SLO'da kaynak gemisi aynı kayda atar; CLO'da ana kayıttan sonra kaynak gemisi atar ve ikinci bir kayıt alınır
+- Seçili atış kipiyle çalışır: Geleneksel tek kaynak; SLO'da kaynak gemisi ayarlanan gecikmeyle aynı kayda atar; CLO'da ana kayıttan sonra kaynak gemisi atar ve ikinci bir kayıt alınır
 - Gemi kayıt boyunca ilerler, kablo onunla gider; her kaynak attığı yerde kalır. Her istasyon sessiz dalga alanından başlar
-- Atışlar `line_streamer.segy`, `line_obs.segy` ve CLO'da `line_streamer_src.segy` dosyalarına eklenir (FFID, atış anındaki kaynak ve alıcı koordinatları, 1 ms örnek aralığı)
+- Atışlar `line_streamer.segy`, `line_obs.segy` ve CLO'da `line_streamer_src.segy` dosyalarına eklenir (FFID, atış anındaki kaynak ve alıcı koordinatları, 1 ms örnek aralığı). SLO'da her atışın iki kaynak konumu ve gecikmesi `line_slo_shots.csv` dosyasına yazılır
 - Klasöre ayrıca `model_velocity.png` (renk ölçekli hız modeli, atışlar, streamer ve OBS ile), `model_velocity.segy` (çözücünün kullandığı hız ızgarası; uygulamaya yeniden yüklenebilir) ve `line_report.pdf` (model görseli ve bütün parametreler) yazılır
 
 ## Performans
@@ -93,6 +97,8 @@ Program: `cpp/build/Release/SeismicFDTD.exe`
 cpp/build/Release/fdtd_tests.exe
 ```
 
+`--part k/n` testlerin n'de birini çalıştırır; parçalar birbirinden bağımsızdır, aynı anda çalıştırılabilir (`--part 1/4` … `--part 4/4`).
+
 Başsız testler şunları denetler:
 
 - CPU–GPU eşliği (alan ve sismogram) ve art arda kurulan GPU çözücülerinin temiz başlaması
@@ -109,6 +115,9 @@ Başsız testler şunları denetler:
 - Dalgacığın basamaksız bitmesi, hareketli kaynağın ızgara gürültüsü üretmemesi
 - Sonraki atışa geçişin atış konumlarını ve kayıtları değiştirmemesi (Geleneksel ve CLO)
 - Hat simülasyonu (iz başlıkları, OBS su derinliği, atışların birbirinden bağımsızlığı, SLO ve CLO kayıtları, model görseli, model SEG-Y'sinin geri okunması, PDF raporu), SEG-Y düzeni ve JSON gidiş-dönüşü
+- Canlı SEG-Y kaydı: başlıklardaki kaynak ve alıcı konumları, CLO'da iki atışın ayrı OBS kayıtları; dosyadaki direkt dalganın varış zamanının 500 – 10000 ms kayıt uzunluğunda aynı kalması ve analitik çözümle karşılaştırılması
+- Atış sürerken değişen ayarların (13 ayar) kaydı bozmaması; SLO gecikmesinin ızgaradan bağımsız olması ve rastgele gecikmenin tekrarlanabilirliği
+- Gösterilen zaman adımı sınırının hemen altının kararlı, hemen üstünün kararsız olması (her türev derecesinde); çözünürlük göstergesinin 1000 m sonra ölçülen bozulmayla karşılaştırılması
 
 `--bench` ile hız ölçümü de çalışır. `--scatter KLASÖR` eğimli bir görsel modelini, `--imagerun KLASÖR GÖRSEL GENİŞLİK DERİNLİK X0 X1 ATIŞ_X SÜRE GRİ=HIZ,… [flip,nofs,steps] [KOŞULAR]` kendi görselinizi düğümden okuma, hücre ortalaması (4 m ve 2 m) ve 1 m referans ızgarasıyla çalıştırıp kayıtları ve dalga alanlarını float32 olarak yazar. Ortam değişkenleri: `FDTD_PIPELINE=0` CPU zaman bloklamasını kapatır, `FDTD_TILE=64x4` GPU iş grubu boyutunu değiştirir.
 

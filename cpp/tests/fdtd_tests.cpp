@@ -10,6 +10,8 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <map>
 #include <string>
 #include <thread>
 #include <vector>
@@ -25,9 +27,12 @@
 #include "core/ImageModel.hpp"
 #include "core/ModelCanvas.hpp"
 #include "core/Colormap.hpp"
+#include "core/Dispersion.hpp"
 #include "core/Report.hpp"
 
 static int failures = 0;
+// In the names of temporary folders: parts of the suite run at the same time
+static int processId() { return _getpid(); }
 #define CHECK(cond, ...)                                              \
     do {                                                              \
         if (!(cond)) { std::printf("  FAIL: " __VA_ARGS__); std::printf("\n"); failures++; } \
@@ -239,7 +244,7 @@ static void testSourceBetweenNodes() {
         for (int i = 0; i < 3; i++) { now += 1.0 / 60; sim.update(now, 1.0 / 60); sim.cpuSolver().wait(); }
         std::vector<float> g2((size_t)sim.N_REC * sim.sismoSamples());
         for (int r = 0; r < sim.N_REC; r++)
-            for (int s = 0; s < sim.sismoSamples(); s++) g2[(size_t)r * sim.sismoSamples() + s] = sim.sismo[(size_t)r * kSismoStride + s];
+            for (int s = 0; s < sim.sismoSamples(); s++) g2[(size_t)r * sim.sismoSamples() + s] = sim.sismo[(size_t)r * sim.sismoStride() + s];
         return g2;
     };
     auto rel = [](const std::vector<float>& a, const std::vector<float>& b) {
@@ -490,7 +495,7 @@ static void testSourceWaveletController() {
                 sim.cpuSolver().wait();
                 const int head = sim.N_REC - 1;
                 const int NSm = sim.sismoSamples();
-                traces[box].assign(sim.sismo.begin() + (size_t)head * kSismoStride, sim.sismo.begin() + (size_t)head * kSismoStride + NSm);
+                traces[box].assign(sim.sismo.begin() + (size_t)head * sim.sismoStride(), sim.sismo.begin() + (size_t)head * sim.sismoStride() + NSm);
 
                 if (box == 0) {
                     // Expected trace from the grid positions of source, receiver and mirror plane
@@ -573,7 +578,7 @@ static void testReceiverInterpolation() {
         for (int r = sim.N_REC - 1; r >= 0; r--) {
             const double o = p.src_rec_dist + p.cable_len - r * p.receiver_spacing;
             if (o > 300.0) break;
-            const float* tr = sim.sismo.data() + (size_t)r * kSismoStride;
+            const float* tr = sim.sismo.data() + (size_t)r * sim.sismoStride();
             const int g0 = (int)(o / 1.5 / dts), g1 = std::min(NS - 2, (int)((o / 1.5 + 70) / dts));
             if (sgn == 0) {
                 int k = g0;
@@ -864,7 +869,7 @@ static void testModelImport() {
             const double x = ix * m.dx, z = iz * m.dz;
             m.v[(size_t)ix * m.nz + iz] = z < seafloor(x) ? 1500.0f : (float)(1800.0 + 1.5 * (z - seafloor(x)));
         }
-    const auto dir = std::filesystem::temp_directory_path() / "fdtd_model_test";
+    const auto dir = std::filesystem::temp_directory_path() / ("fdtd_model_test_" + std::to_string(processId()));
     std::filesystem::create_directories(dir);
     auto u8 = [](const std::filesystem::path& p) { const std::u8string s = p.u8string(); return std::string(s.begin(), s.end()); };
     std::string err;
@@ -1001,7 +1006,7 @@ std::string runLine(double firstX, int n, double interval, const std::filesystem
 // Velocity model drawn as an image: gray levels, merged colours, the model in the simulation
 static void testImageModel() {
     std::printf("[image model] gray levels of an image -> velocities -> simulation\n");
-    const auto dir = std::filesystem::temp_directory_path() / "fdtd_image_test";
+    const auto dir = std::filesystem::temp_directory_path() / ("fdtd_image_test_" + std::to_string(processId()));
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
     // 60 x 30: rows 0-9 black, 10-19 red (200,50,50), 20-29 green (0,162,0) - red and green both
@@ -1192,14 +1197,14 @@ static double boundaryReflection(float v, bool freeSurface, float freq) {
         double now = 0;
         while (sim.cycle_t < sim.sismoSteps()) { now += 1.0 / 60; sim.update(now, 1.0 / 60); sim.cpuSolver().wait(); }
         for (int i = 0; i < 3; i++) { now += 1.0 / 60; sim.update(now, 1.0 / 60); sim.cpuSolver().wait(); }
-        rec[big].assign(sim.sismo.begin(), sim.sismo.begin() + (size_t)sim.N_REC * kSismoStride);
+        rec[big].assign(sim.sismo.begin(), sim.sismo.begin() + (size_t)sim.N_REC * sim.sismoStride());
         nrec = sim.N_REC;
         ns = sim.sismoSamples();
     }
     double mx = 0, d = 0;
     for (int r = 0; r < nrec; r++)
         for (int s = 0; s < ns; s++) {
-            const size_t k = (size_t)r * kSismoStride + s;
+            const size_t k = (size_t)r * ns + s;   // the stride is the sample count
             mx = std::max(mx, (double)std::fabs(rec[1][k]));
             d = std::max(d, (double)std::fabs(rec[0][k] - rec[1][k]));
         }
@@ -1469,7 +1474,7 @@ static void scatterDemo(const std::string& outDir, double flatAt) {
         const int ns = sim.sismoSamples();
         std::vector<float> gather((size_t)sim.N_REC * ns);
         for (int k = 0; k < sim.N_REC; k++)
-            for (int s = 0; s < ns; s++) gather[(size_t)k * ns + s] = sim.sismo[(size_t)k * kSismoStride + s];
+            for (int s = 0; s < ns; s++) gather[(size_t)k * ns + s] = sim.sismo[(size_t)k * sim.sismoStride() + s];
         std::vector<float> v(sim.vsq.size());
         for (size_t k = 0; k < v.size(); k++) v[k] = (float)(std::sqrt((double)sim.vsq[k]) * kVelocityNorm);
         auto dump = [&](const std::string& f, const std::vector<float>& a) {
@@ -1609,7 +1614,7 @@ static void imageRun(int argc, char** argv) {
         const int ns = sim.sismoSamples();
         std::vector<float> gather((size_t)sim.N_REC * ns);
         for (int k = 0; k < sim.N_REC; k++)
-            for (int s = 0; s < ns; s++) gather[(size_t)k * ns + s] = sim.sismo[(size_t)k * kSismoStride + s];
+            for (int s = 0; s < ns; s++) gather[(size_t)k * ns + s] = sim.sismo[(size_t)k * sim.sismoStride() + s];
         std::vector<float> v(sim.vsq.size());
         for (size_t k = 0; k < v.size(); k++) v[k] = (float)(std::sqrt((double)sim.vsq[k]) * kVelocityNorm);
         dump(std::string(r.name) + "_gather.f32", gather);
@@ -1751,7 +1756,7 @@ static void testRegridAfterRun() {
 static void testLineExport() {
     using namespace linetest;
     std::printf("[line] every shot of a line into line_streamer.segy / line_obs.segy\n");
-    const auto root = std::filesystem::temp_directory_path() / "fdtd_line_test";
+    const auto root = std::filesystem::temp_directory_path() / ("fdtd_line_test_" + std::to_string(processId()));
     std::error_code ec;
     std::filesystem::remove_all(root, ec);
     std::filesystem::create_directories(root);
@@ -1773,7 +1778,7 @@ static void testLineExport() {
         const size_t h = 3600 + t * TB;
         const int shot = (int)(t / nRec);
         ffidOk += be32(st, h + 8) == shot + 1;
-        sxOk += be32(st, h + 72) == (int32_t)std::lround(500 + 50.0 * shot);
+        sxOk += be32(st, h + 72) == (int32_t)std::lround(100 * (500 + 50.0 * shot)) && be16(st, h + 70) == -100;   // centimetres
         seqOk += be32(st, h + 0) == (int32_t)(t + 1);
     }
     std::printf("  streamer: %zu traces (%d per shot), %d samples at %d us; OBS: %zu traces\n", nTr, nRec, ns, dtUs, nObsTr);
@@ -1794,9 +1799,9 @@ static void testLineExport() {
         for (size_t i = 0; i < nObs1; i++) {
             const double x = (i + 1) * ref.p.obs_spacing;
             const double want = ref.seafloorDepth(x) - ref.OCEAN_Y;
-            const double got = be32(ob, 3600 + i * TB + 64);
+            const double got = be32(ob, 3600 + i * TB + 64) / 100.0;
             worst = std::max(worst, std::fabs(got - want));
-            ok += std::fabs(got - want) <= 0.5 && got > 0;
+            ok += std::fabs(got - want) <= 0.011 && got > 0;
         }
         std::printf("  OBS water depth in the headers: %d of %zu match the seafloor below the sea surface (worst %.2f m)\n", ok, nObs1, worst);
         CHECK(ok == (int)nObs1, "OBS depth headers off by up to %.1f m", worst);
@@ -1858,7 +1863,7 @@ static void testLineExport() {
         double peak = 0;
         for (size_t t = 0; t < nsv; t++) {
             const int shot = (int)(t / nRec);
-            sxv += std::abs(be32(sv, 3600 + t * TB + 72) - (int32_t)std::lround(500 + 50.0 * shot + off + 4.5 * 0.514444 * 0.3)) <= 1;
+            sxv += std::fabs(be32(sv, 3600 + t * TB + 72) / 100.0 - (500 + 50.0 * shot + off + 4.5 * 0.514444 * 0.3)) <= 0.011;
             for (int k = 0; k < ns; k++) peak = std::max(peak, (double)std::fabs(bef(sv, 3600 + t * TB + 240 + (size_t)k * 4)));
         }
         std::printf("  CLO: main %zu, source vessel %zu streamer traces (source X ok %d), OBS %zu traces; source vessel peak %.3g\n",
@@ -1883,9 +1888,410 @@ static void testLineExport() {
                 dd = std::max(dd, (double)std::fabs(bef(sl, o) - bef(ob, o)));
             }
         std::printf("  SLO: blended record differs from the single-source one by %.3g\n", dd);
+        std::ifstream csv(std::filesystem::u8path(dirS) / "line_slo_shots.csv");
+        std::string head, row;
+        std::getline(csv, head);
+        std::getline(csv, row);
+        int k = 0;
+        double xm = 0, xv = 0, ms = 0;
+        const bool parsed = std::sscanf(row.c_str(), "%d,%lf,%lf,%lf", &k, &xm, &xv, &ms) == 4;
+        const SimParams def;
+        std::printf("  SLO firing times: %s\n", row.c_str());
+        CHECK(parsed && k == 1 && xm == 500 && std::fabs(ms - def.slo_delay_ms) < 1e-3 &&
+                  std::fabs(xv - (500 + def.src_offset + def.ship_speed_knots * 0.514444 * ms / 1000)) < 2e-3, "line_slo_shots.csv: %s", row.c_str());
         CHECK(dd > 1e-3, "SLO line recorded no second source");
     }
     std::filesystem::remove_all(root, ec);
+}
+
+// ── Live SEG-Y files and the record they hold ──────────────────────────────
+namespace livetest {
+using namespace linetest;
+// Coordinate field of a trace header (bytes 73-88) with its scalar (bytes 71-72) applied
+double coord(const std::vector<uint8_t>& b, size_t th, int off) {
+    const int sc = be16(b, th + 70);
+    const double v = be32(b, th + off);
+    return sc < 0 ? v / -sc : sc > 0 ? v * sc : v;
+}
+// Elevation / depth field (bytes 41-68) with its scalar (bytes 69-70)
+double depth(const std::vector<uint8_t>& b, size_t th, int off) {
+    const int sc = be16(b, th + 68);
+    const double v = be32(b, th + off);
+    return sc < 0 ? v / -sc : sc > 0 ? v * sc : v;
+}
+struct Gather {
+    std::vector<uint8_t> b;
+    int ns = 0, dtUs = 0, n = 0;
+    size_t th(int i) const { return 3600 + (size_t)i * (240 + (size_t)ns * 4); }
+    float at(int i, int s) const { return bef(b, th(i) + 240 + (size_t)s * 4); }
+    double sx(int i = 0) const { return coord(b, th(i), 72); }
+    double gx(int i) const { return coord(b, th(i), 80); }
+};
+Gather open(const std::filesystem::path& p) {
+    Gather g;
+    g.b = readFile(p);
+    if (g.b.size() <= 3600) return g;
+    g.ns = be16(g.b, 3220);
+    g.dtUs = be16(g.b, 3216);
+    g.n = (int)((g.b.size() - 3600) / (240 + (size_t)g.ns * 4));
+    return g;
+}
+struct Fired { bool main; double x, head, ms; };
+struct Run {
+    std::map<std::string, Gather> files;
+    std::vector<Fired> fired;   // every shot: where the source was, the cable head at that moment
+};
+// Runs live with SEG-Y recording on until `shots` shots are saved. prepare: before the start;
+// during: once per frame while running
+Run run(Mode mode, int shots, const std::function<void(Simulation&)>& prepare,
+        const std::function<void(Simulation&, double)>& during = nullptr) {
+    Run r;
+    const auto root = std::filesystem::temp_directory_path() / ("fdtd_live_test_" + std::to_string(processId()));
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    std::filesystem::create_directories(root);
+    Simulation sim;
+    sim.userForceCPU = true;
+    sim.p.speed_ms = 16;
+    prepare(sim);
+    sim.startMode(mode);
+    const std::u8string u = root.u8string();
+    sim.segyStart(std::string(u.begin(), u.end()));
+    double now = 0;
+    size_t seen = 0;
+    for (int guard = 0; sim.segyShotsSaved() < shots && guard < 200000 && !sim.instability; guard++) {
+        const size_t count = (size_t)sim.shotsMain + sim.shotsSrc;
+        if (count > seen && !sim.shots.empty()) {
+            for (size_t k = sim.shots.size() - std::min(sim.shots.size(), count - seen); k < sim.shots.size(); k++) {
+                const Shot& s = sim.shots[k];
+                r.fired.push_back({s.main, s.x, s.x - (s.main ? 0.0 : sim.p.src_offset) - sim.p.src_rec_dist, s.t0 * sim.dtPhy() * 1000.0});
+            }
+            seen = count;
+        }
+        if (during) during(sim, now);
+        now += 1.0 / 60;
+        sim.update(now, 1.0 / 60);
+        sim.cpuSolver().wait();
+    }
+    for (const auto& e : std::filesystem::recursive_directory_iterator(root))
+        if (e.is_regular_file()) r.files[e.path().filename().string()] = open(e.path());
+    std::filesystem::remove_all(root, ec);
+    return r;
+}
+// largest |a - b| over the largest |b| (1e9 if the gathers do not match in size)
+double relDiff(const Gather& a, const Gather& b) {
+    if (a.n != b.n || a.ns != b.ns || a.n == 0) return 1e9;
+    double d = 0, mx = 0;
+    for (int i = 0; i < a.n; i++)
+        for (int s = 0; s < a.ns; s++) {
+            d = std::max(d, (double)std::fabs(a.at(i, s) - b.at(i, s)));
+            mx = std::max(mx, (double)std::fabs(b.at(i, s)));
+        }
+    return mx > 0 ? d / mx : 1e9;
+}
+GridModel water(double W, double D, float v = 1500) {
+    GridModel m;
+    m.nx = m.nz = 101;
+    m.dx = W / 100; m.dz = D / 100;
+    m.source = "uniform";
+    m.v.assign(101 * 101, v);
+    return m;
+}
+// Time shift (ms, + = later) that fits `tr` (1 ms samples) best to the analytic direct wave of
+// a Ricker of frequency f after r metres of water, and the misfit left without that shift
+void directWave(const Gather& g, int trace, double r, double f, double& shift, double& misfit) {
+    const std::vector<double> tp = targetPulse(Wavelet::Ricker, 3 * kPulseRate);
+    const int t0 = std::max(0, (int)(r / 1.5) - 5), t1 = std::min(g.ns, (int)(r / 1.5 + 3000 / f) + 5);
+    auto fit = [&](double sh) {
+        double ab = 0, aa = 0, bb = 0;
+        for (int t = t0; t < t1; t++) {
+            const double a = g.at(trace, t), e = pulseAt(tp, f, (t - sh) / 1000.0 - r / 1500.0);
+            ab += a * e; aa += a * a; bb += e * e;
+        }
+        return aa > 0 && bb > 0 ? 1 - ab * ab / (aa * bb) : 1.0;
+    };
+    double best = 1e9;
+    for (double sh = -4; sh <= 4; sh += 0.01)
+        if (fit(sh) < best) { best = fit(sh); shift = sh; }
+    misfit = std::sqrt(std::max(0.0, fit(0)));
+}
+} // namespace livetest
+
+// The headers must hold where each shot was fired and where the cable was at that moment. The
+// export used the ship's position when the record was complete, and for the OBS file the point
+// midway between the two sources: 227 m off with the default settings. Coordinates were whole
+// metres (a 6.25 m receiver spacing read 7, 6, 6). In CLO the OBS file held both shots added.
+static void testLiveSegyHeaders() {
+    using namespace livetest;
+    std::printf("[live segy] headers hold the firing positions; CLO writes one OBS file per shot\n");
+    auto prepare = [](Simulation& s) { s.p.sismo_ms = 400; s.init(false); };
+    const Run trad = run(Mode::Trad, 2, prepare);
+    double worst = 0;
+    auto check = [&](const Run& r, const char* file, const Fired& f, bool streamer) {
+        const auto it = r.files.find(file);
+        CHECK(it != r.files.end() && it->second.n > 0, "%s missing", file);
+        if (it == r.files.end() || it->second.n == 0) return;
+        const Gather& g = it->second;
+        double es = 0, eg = 0;
+        for (int i = 0; i < g.n; i++) {
+            es = std::max(es, std::fabs(g.sx(i) - f.x));
+            const double want = streamer ? f.head - 350.0 + i * 6.25 : (i + 1) * 50.0;
+            eg = std::max(eg, std::fabs(g.gx(i) - want));
+        }
+        std::printf("  %-28s source x %.2f (fired at %.2f), receivers within %.3f m\n", file, g.sx(), f.x, eg);
+        CHECK(es < 0.011 && eg < 0.011, "%s: source x off by %.2f m, receivers by %.2f m", file, es, eg);
+        worst = std::max({worst, es, eg});
+    };
+    CHECK(trad.fired.size() >= 2, "Trad: %zu shots", trad.fired.size());
+    if (trad.fired.size() < 2) return;
+    check(trad, "shot_0001_streamer_main.segy", trad.fired[0], true);
+    check(trad, "shot_0001_obs.segy", trad.fired[0], false);
+    check(trad, "shot_0002_streamer_main.segy", trad.fired[1], true);
+    check(trad, "shot_0002_obs.segy", trad.fired[1], false);
+    const Run clo = run(Mode::CLO, 1, prepare);
+    CHECK(clo.fired.size() == 2 && !clo.fired[1].main, "CLO: %zu shots", clo.fired.size());
+    if (clo.fired.size() != 2) return;
+    check(clo, "shot_0001_streamer_main.segy", clo.fired[0], true);
+    check(clo, "shot_0001_streamer_src.segy", clo.fired[1], true);
+    check(clo, "shot_0001_obs.segy", clo.fired[0], false);
+    check(clo, "shot_0001_obs_src.segy", clo.fired[1], false);
+    // The main shot is the same one as in the single-source run: so must its OBS record be
+    const double d = relDiff(clo.files.at("shot_0001_obs.segy"), trad.files.at("shot_0001_obs.segy"));
+    std::printf("  CLO main OBS record against the same shot alone: max diff %.2e\n", d);
+    CHECK(d < 1e-4, "the CLO main OBS record holds something else than the main shot (%.2e)", d);
+}
+
+// Exported traces have 1 ms samples from the firing instant on. They used to be stretched from
+// end to end of the stored record: the same wave came up to 0.8 ms earlier or later depending
+// on the record length, and at 10 s (2.7 ms stored samples) with 9 % less amplitude.
+static void testExportTimes() {
+    using namespace livetest;
+    std::printf("[export times] direct wave in the SEG-Y file against the analytic one, by record length\n");
+    Gather first;
+    for (int ms : {500, 2000, 4000, 10000}) {
+        const Run r = run(Mode::Trad, 1, [&](Simulation& s) {
+            s.p.sismo_ms = ms;
+            s.p.free_surface = false;
+            s.p.ship_speed_knots = 0;
+            s.p.obs_enabled = false;
+            s.p.sismo_only = true;
+            s.p.speed_ms = 60;
+            s.p.cable_len = 200; s.p.receiver_spacing = 100; s.p.src_rec_dist = 100;
+            s.p.source_depth = 40; s.p.cable_head_depth = s.p.cable_tail_depth = 40;
+            s.init(false);
+            std::string err;
+            s.loadModel(water(600, 150), GridModel{}, err);
+            s.onShipX(550);   // source at 500 m, receivers at 200, 300 and 400 m
+        });
+        const auto it = r.files.find("shot_0001_streamer_main.segy");
+        CHECK(it != r.files.end(), "%d ms: no file", ms);
+        if (it == r.files.end()) continue;
+        const Gather& g = it->second;
+        CHECK(g.n == 3 && g.ns == ms && g.dtUs == 1000, "%d ms: %d traces of %d samples", ms, g.n, g.ns);
+        if (first.n == 0) first = g;
+        double sh1, m1, sh3, m3, d = 0, mx = 0;
+        directWave(g, 2, 100, 50, sh1, m1);
+        directWave(g, 0, 300, 50, sh3, m3);
+        for (int i = 0; i < g.n; i++)
+            for (int s = 0; s < 400; s++) {
+                d = std::max(d, (double)std::fabs(g.at(i, s) - first.at(i, s)));
+                mx = std::max(mx, (double)std::fabs(first.at(i, s)));
+            }
+        std::printf("  %5d ms record: arrival %+.2f ms (100 m), %+.2f ms (300 m), difference from the 500 ms record %.2f %%\n", ms, sh1, sh3, 100 * d / mx);
+        // What is left: the time step's dispersion (0.035 ms per 100 m on this grid), and 0.045 ms
+        // from the near field at 100 m and the half-integral table of the source pulse
+        CHECK(std::fabs(sh1) < 0.10, "%d ms: direct wave %+.2f ms off after 100 m", ms, sh1);
+        CHECK(std::fabs(sh3) < 0.18, "%d ms: direct wave %+.2f ms off after 300 m", ms, sh3);
+        CHECK(d < 0.005 * mx, "%d ms: the record depends on its length (%.2f %%)", ms, 100 * d / mx);
+    }
+}
+
+// Changing a setting in the middle of a record must not leave half of the old and half of the
+// new one in it: the shot starts again, from the same place, with the new setting. The first
+// record saved is then the one an undisturbed run with that setting gives. The shot interval
+// is no part of the record: it counts from the next shot on and leaves the current one alone.
+static void testChangeDuringRecord() {
+    using namespace livetest;
+    std::printf("[change during a record] the record equals an undisturbed one with the new setting\n");
+    struct C { const char* what; Mode mode; std::function<void(Simulation&, double)> change; bool nextShot = false; };
+    const C cases[] = {
+        {"record length", Mode::Trad, [](Simulation& s, double) { s.p.sismo_ms = 5000; }},
+        {"time step", Mode::Trad, [](Simulation& s, double) { s.p.dt = 0.4f; s.onTimeStep(); }},
+        {"frequency", Mode::Trad, [](Simulation& s, double) { s.p.freq = 30; }},
+        {"source depth", Mode::Trad, [](Simulation& s, double) { s.p.source_depth = 20; }},
+        {"cable depth", Mode::Trad, [](Simulation& s, double) { s.p.cable_tail_depth = 40; }},
+        {"near offset", Mode::Trad, [](Simulation& s, double) { s.p.src_rec_dist = 150; }},
+        {"ship speed", Mode::Trad, [](Simulation& s, double) { s.p.ship_speed_knots = 9; }},
+        {"ship position", Mode::Trad, [](Simulation& s, double) { s.onShipX(600); }},
+        {"derivative order", Mode::Trad, [](Simulation& s, double) { s.p.fd_order = 4; s.onFdOrder(); }},
+        {"grid spacing", Mode::Trad, [](Simulation& s, double now) { s.p.dh = 5; s.onGridSize(now); }},
+        {"model", Mode::Trad, [](Simulation& s, double) { s.p.geology = GeologyModel::Flat; s.onGeology(); }},
+        {"free surface", Mode::Trad, [](Simulation& s, double) { s.toggleFreeSurface(); }},
+        {"source vessel", Mode::SLO, [](Simulation& s, double) { s.p.src_offset = 200; s.onSourceOffset(); }},
+        {"shot interval (CLO)", Mode::CLO, [](Simulation& s, double) { s.p.shot_interval = 12.5f; }, true},
+    };
+    auto prepare = [](Simulation& s) { s.p.sismo_ms = 500; s.init(false); };
+    for (const C& c : cases) {
+        const Run want = run(c.mode, 1, [&](Simulation& s) {
+            prepare(s);
+            if (c.nextShot) return;
+            c.change(s, 0);
+            s.update(1, 1.0 / 60);   // a debounced regrid
+        });
+        bool done = false;
+        const Run got = run(c.mode, 1, prepare, [&](Simulation& s, double now) {
+            if (!done && s.cycle_t * s.dtPhy() > 0.2) { done = true; c.change(s, now); }
+        });
+        double d = 0;
+        bool heads = want.files.size() == got.files.size() && !want.files.empty();
+        for (const auto& [name, g] : want.files) {
+            const auto it = got.files.find(name);
+            if (it == got.files.end()) { heads = false; continue; }
+            d = std::max(d, relDiff(it->second, g));
+            for (int i = 0; i < std::min(g.n, it->second.n); i++)
+                heads = heads && std::equal(g.b.begin() + g.th(i), g.b.begin() + g.th(i) + 240, it->second.b.begin() + it->second.th(i));
+        }
+        std::printf("  %-20s %zu files, headers %s, samples differ by %.2e\n", c.what, got.files.size(), heads ? "equal" : "DIFFER", d);
+        CHECK(done && heads && d < 1e-4, "%s changed during a record: files or headers differ (%d), samples by %.2e", c.what, !heads, d);
+    }
+}
+
+// SLO: the source vessel fires a set time after the ship, whatever the grid. It was 25 time
+// steps: 16.7 ms on an 8 m grid, 2.1 ms on a 1 m one.
+static void testSloDelay() {
+    std::printf("[SLO delay] time between the two shots by grid spacing\n");
+    double lo = 1e9, hi = 0;
+    for (float dh : {8.0f, 4.0f, 2.0f}) {
+        Simulation sim;
+        sim.userForceCPU = true;
+        sim.p.dh = dh;
+        sim.init(false);
+        sim.startMode(Mode::SLO);
+        CHECK(sim.shots.size() == 2, "SLO fired %zu shots", sim.shots.size());
+        if (sim.shots.size() != 2) return;
+        const double ms = (sim.shots[1].t0 - sim.shots[0].t0) * sim.dtPhy() * 1000.0;
+        std::printf("  dh %g m: %.2f ms\n", dh, ms);
+        lo = std::min(lo, ms); hi = std::max(hi, ms);
+    }
+    CHECK(hi - lo < 1e-3 && std::fabs(lo - SimParams{}.slo_delay_ms) < 1e-3, "the delay is not the one set (%.2f - %.2f ms)", lo, hi);
+
+    // Random part: within its range, different from shot to shot, the same in every run
+    Simulation a, b;
+    a.p.slo_delay_ms = b.p.slo_delay_ms = 20;
+    a.p.slo_dither_ms = b.p.slo_dither_ms = 100;
+    double mn = 1e9, mx = 0, mean = 0;
+    bool same = true;
+    for (int k = 1; k <= 500; k++) {
+        const double d = a.sloDelayMs(k);
+        same = same && d == b.sloDelayMs(k);
+        mn = std::min(mn, d); mx = std::max(mx, d); mean += d / 500;
+    }
+    std::printf("  20 ms + 0..100 ms random: 500 shots from %.1f to %.1f ms, mean %.1f\n", mn, mx, mean);
+    CHECK(same && mn >= 20 && mn < 25 && mx <= 120 && mx > 115 && std::fabs(mean - 70) < 5, "random delays %.1f - %.1f, mean %.1f", mn, mx, mean);
+    // The live run fires shot 1 after the delay of shot 1
+    b.userForceCPU = true;
+    b.init(false);
+    b.startMode(Mode::SLO);
+    CHECK(b.shots.size() == 2 && std::fabs(b.shots[1].t0 * b.dtPhy() * 1000 - a.sloDelayMs(1)) < 1e-6, "shot 1 did not take its delay");
+}
+
+// The distortion shown in the panel against what the solver really does to a direct wave over
+// 1000 m of water, and the grid spacing it suggests.
+static void testResolutionGauge() {
+    using namespace livetest;
+    std::printf("[resolution gauge] distortion shown against the one measured after 1000 m of water\n");
+    CHECK(std::fabs(waveletTopFrequency(Wavelet::Ricker) - 2.39) < 0.03, "Ricker top frequency %.2f", waveletTopFrequency(Wavelet::Ricker));
+    struct C { float dh, dt; int order; };
+    std::vector<C> cases = {{4, 0.5f, 10}, {4, 0.2f, 10}, {4, 0.5f, 4}, {3, 0.5f, 10}, {2, 0.5f, 10}};
+    for (size_t k = 0; k < cases.size(); k++) {
+        const C c = cases[k];
+        double shown = 0;
+        NumericalStatus st{};
+        const Run r = run(Mode::Trad, 1, [&](Simulation& s) {
+            s.p.dh = c.dh; s.p.dt = c.dt; s.p.fd_order = c.order;
+            s.p.sismo_ms = 760; s.p.speed_ms = 60; s.p.sismo_only = true;
+            s.p.free_surface = false; s.p.ship_speed_knots = 0; s.p.obs_enabled = false;
+            s.p.cable_len = 100; s.p.receiver_spacing = 100; s.p.src_rec_dist = 900; s.p.ship_src_dist = 0;
+            s.p.source_depth = 120; s.p.cable_head_depth = s.p.cable_tail_depth = 120;
+            s.init(false);
+            std::string err;
+            s.loadModel(water(1080, 240), GridModel{}, err);
+            s.onShipX(1040);
+            st = s.numericalStatus();
+            shown = st.distortion;
+        });
+        const auto it = r.files.find("shot_0001_streamer_main.segy");
+        CHECK(it != r.files.end(), "no record");
+        if (it == r.files.end()) return;
+        double sh, measured;
+        directWave(it->second, 0, 1000, 50, sh, measured);
+        std::printf("  dh %g m, coefficient %.2f, order %2d: shown %.1f %%, measured %.1f %%; suggests %.1f m, %.2f\n", c.dh, c.dt, c.order,
+                    100 * shown, 100 * measured, st.dhSuggest, st.dtSuggest);
+        CHECK(std::fabs(shown - measured) < 0.02 + 0.15 * measured, "gauge shows %.1f %%, the wave is %.1f %% off", 100 * shown, 100 * measured);
+        CHECK(st.dhSuggest > 0 && st.dtSuggest > 0, "suggests nothing");
+        if (k == 0) cases.push_back({(float)st.dhSuggest, (float)st.dtSuggest, c.order});   // the suggestion itself, last
+        if (k == cases.size() - 1) CHECK(shown <= 0.0501 && measured < 0.07, "the suggested grid still distorts by %.1f %%", 100 * measured);
+    }
+}
+
+// GPU engine: a record long enough to need more samples per trace than the buffers were made
+// with, set while the engine is already running
+static void testGpuRecordLength(bool haveGpu) {
+    std::printf("[gpu record length] recordings after the record length changed on a running engine\n");
+    if (!haveGpu) { std::printf("  SKIP: no OpenGL 4.3 context\n"); return; }
+    std::vector<float> rec[2];
+    for (int gpu = 0; gpu < 2; gpu++) {
+        Simulation sim;
+        sim.userForceCPU = !gpu;
+        sim.p.speed_ms = 40; sim.p.sismo_only = true;
+        sim.init(true);
+        CHECK(sim.usingGpu() == (gpu == 1), "engine: %s", sim.badge.reason.c_str());
+        if (sim.usingGpu() != (gpu == 1)) return;
+        double now = 0;
+        auto step = [&] { now += 1.0 / 60; sim.update(now, 1.0 / 60); sim.cpuSolver().wait(); sim.gpuSolver().wait(); };
+        sim.startMode(Mode::Trad);
+        for (int k = 0; k < 4; k++) step();
+        sim.p.sismo_ms = 9000;
+        while (sim.record().ms != 9000 || sim.cycle_t * sim.dtPhy() < 0.4) step();
+        step();
+        for (int r = 0; r < sim.N_REC * 2 + sim.N_OBS; r++)
+            rec[gpu].insert(rec[gpu].end(), sim.sismo.begin() + (size_t)r * sim.sismoStride(), sim.sismo.begin() + (size_t)r * sim.sismoStride() + 390);
+        CHECK(sim.sismoSamples() == 9000, "%d samples per trace", sim.sismoSamples());
+    }
+    double d = 0, mx = 0;
+    for (size_t i = 0; i < rec[0].size(); i++) {
+        d = std::max(d, (double)std::fabs(rec[0][i] - rec[1][i]));
+        mx = std::max(mx, (double)std::fabs(rec[0][i]));
+    }
+    std::printf("  9000 samples per trace: max |CPU - GPU| %.2e of %.3g\n", d, mx);
+    CHECK(mx > 0 && d < 1e-3 * mx, "GPU recordings differ from the CPU's (%.2e of %.3g)", d, mx);
+}
+
+// The time-step limit shown must be the real one: just below it the run stays stable, just
+// above it blows up. Orders 8 and 10 used rounded coefficient sums (1.28, 1.31 instead of
+// 1.2863, 1.3167) and blew up at 99.9 % of the limit shown.
+static void testStabilityLimit() {
+    std::printf("[stability limit] runs just below and just above the time-step limit shown\n");
+    for (int order : {2, 4, 6, 8, 10})
+        for (double r : {0.999, 1.004}) {
+            Simulation sim;
+            sim.userForceCPU = true;
+            sim.p.fd_order = order;
+            sim.p.sismo_ms = 4000; sim.p.speed_ms = 60; sim.p.sismo_only = true;
+            sim.p.ship_speed_knots = 0; sim.p.expanding_box = false; sim.p.obs_enabled = false;
+            sim.init(false);
+            std::string err;
+            sim.loadModel(livetest::water(400, 200, 4080), GridModel{}, err);
+            sim.alerts.clear();
+            sim.p.dt = (float)(sim.numericalStatus().dt_max * r);
+            sim.onTimeStep();
+            sim.onShipX(250);
+            sim.startMode(Mode::Trad);
+            double now = 0;
+            while (!sim.instability && sim.cycle_t * sim.dtPhy() < 3.9) { now += 1.0 / 60; sim.update(now, 1.0 / 60); sim.cpuSolver().wait(); }
+            std::printf("  order %2d, coefficient %.4f = %.1f %% of the limit: %s\n", order, sim.p.dt, 100 * r, sim.instability ? "unstable" : "stable");
+            CHECK(sim.instability == (r > 1), "order %d: %s at %.1f %% of the limit shown", order, sim.instability ? "unstable" : "stable", 100 * r);
+        }
 }
 
 static void testSegy() {
@@ -1905,24 +2311,33 @@ static void testSegy() {
     const uint8_t* th = &buf[3600 + 240 + 400];   // trace 2 header
     CHECK(be32(th) == 2, "trace sequence");
     CHECK((int32_t)be32(th + 36) == 110 - 320, "offset %d", (int32_t)be32(th + 36));
-    CHECK((int32_t)be32(th + 48) == -8, "source depth");
+    CHECK((int32_t)be32(th + 48) == -800 && (int16_t)be16(th + 68) == -100, "source depth");
+    CHECK((int32_t)be32(th + 72) == 32000 && (int32_t)be32(th + 80) == 11000 && (int16_t)be16(th + 70) == -100, "coordinates in cm");
     uint32_t u = be32(th + 240 + 4);
     float f; std::memcpy(&f, &u, 4);
     CHECK(f == tr[100 + 1], "sample value %g", f);
-    auto rs = resampleGather(tr.data(), 0, 1, 100, 100, 199);
-    CHECK(std::fabs(rs[1] - 0.25f) < 1e-6f && rs[198] == tr[99], "resampler");
+    // A 60 Hz sine stored every 1.3 ms from 0.4 ms on, read back at 1 ms
+    std::vector<float> in(400);
+    for (int g = 0; g < 400; g++) in[g] = (float)std::sin(2 * M_PI * 0.060 * (0.4 + 1.3 * g));
+    const std::vector<float> rs = resampleGather(in.data(), 0, 1, 400, 400, 0.4, 1.3, 500);
+    double worst = 0;
+    for (int t = 20; t < 480; t++) worst = std::max(worst, std::fabs(rs[t] - std::sin(2 * M_PI * 0.060 * t)));
+    std::printf("  resampler: 60 Hz sine from 1.3 ms to 1 ms samples, largest error %.1e\n", worst);
+    CHECK(worst < 2e-3, "resampler error %.2e", worst);
 }
 
 static void testJson() {
     std::printf("[json] round trip + HTML-format file\n");
     SimParams p;
     p.fd_order = 6; p.dh = 2.5f; p.geology = GeologyModel::Fault; p.obs_enabled = false; p.sismo_ms = 3500;
+    p.slo_delay_ms = 42.5f; p.slo_dither_ms = 120;
     std::string j = paramsToJson(p, 512.0);
     SimParams q;
     double ship = 0;
     std::string err;
     CHECK(paramsFromJson(j, q, ship, err), "parse own output: %s", err.c_str());
-    CHECK(q.fd_order == 6 && q.dh == 2.5f && q.geology == GeologyModel::Fault && !q.obs_enabled && q.sismo_ms == 3500 && ship == 512,
+    CHECK(q.fd_order == 6 && q.dh == 2.5f && q.geology == GeologyModel::Fault && !q.obs_enabled && q.sismo_ms == 3500 && ship == 512 &&
+              q.slo_delay_ms == 42.5f && q.slo_dither_ms == 120,
           "round trip values");
     // A file exactly as written by the browser version (all values are strings)
     const char* html = R"({ "sl_fdOrder": "8", "sl_dh": "2", "sl_dt": "0.4", "sl_npml": "30", "sl_freq": "35",
@@ -1936,6 +2351,8 @@ static void testJson() {
     CHECK(h.fd_order == 8 && h.dh == 2.0f && std::fabs(h.dt - 0.4f) < 1e-6f && h.receiver_spacing == 12.5f &&
               h.geology == GeologyModel::Flat && h.domain_W == 2000 && h.sismo_ms == 3000 && ship == 600,
           "HTML values");
+    CHECK(std::fabs(h.slo_delay_ms - 25 * 2 * 0.4 / 6) < 1e-4 && h.slo_dither_ms == 0,
+          "a file without the SLO delay keeps the 25 time steps it was made with (%.3f ms)", h.slo_delay_ms);
     CHECK(!paramsFromJson("{ bad json", h, ship, err), "malformed JSON must fail");
     CHECK(jsNum(0.1f) == "0.1" && jsNum(6.25f) == "6.25" && jsNum(40.0f) == "40", "float formatting: %s", jsNum(0.1f).c_str());
     SimParams n;
@@ -2233,6 +2650,10 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--canvas") { testModelCanvas(); return failures ? 1 : 0; }
     if (argc > 1 && std::string(argv[1]) == "--image") { testImageModel(); return failures ? 1 : 0; }
     if (argc > 1 && std::string(argv[1]) == "--skipgap") { testSkipGap(); return failures ? 1 : 0; }
+    if (argc > 1 && std::string(argv[1]) == "--records") {
+        testLiveSegyHeaders(); testExportTimes(); testChangeDuringRecord(); testSloDelay(); testStabilityLimit(); testResolutionGauge();
+        return failures ? 1 : 0;
+    }
     bool haveGpu = false;
     GLFWwindow* win = nullptr;
     if (glfwInit()) {
@@ -2251,6 +2672,9 @@ int main(int argc, char** argv) {
             }
         }
     }
+    if (argc > 1 && std::string(argv[1]) == "--gpurecord") { testGpuRecordLength(haveGpu); return failures ? 1 : 0; }
+    if (argc > 1 && std::string(argv[1]) == "--gauge") { testResolutionGauge(); return failures ? 1 : 0; }
+    if (argc > 1 && std::string(argv[1]) == "--line") { testLineExport(); testSegy(); testJson(); return failures ? 1 : 0; }
     if (argc > 1 && std::string(argv[1]) == "--colormaps") { testColormaps(); return failures ? 1 : 0; }
     if (argc > 1 && std::string(argv[1]) == "--cellavg") { testCellAverage(); return failures ? 1 : 0; }
     if (argc > 1 && std::string(argv[1]) == "--smoothb") { testSmoothBoundaries(); return failures ? 1 : 0; }
@@ -2302,32 +2726,59 @@ int main(int argc, char** argv) {
         glfwTerminate();
         return 0;
     }
-    testParity(haveGpu);
-    testGpuReinit(haveGpu);
-    testPixels();
-    testInstability(haveGpu);
-    testEikonal();
-    testWavelets();
-    testRadiatedPulse();
-    testPipelineMatchesBarrier();
-    testSourceWaveletController();
-    testReceiverInterpolation();
-    testRegridAfterRun();
-    testBoundaryReflections();
-    testColormaps();
-    testCellAverage();
-    testSmoothBoundaries();
-    testSourceBetweenNodes();
-    testPulseEnd();
-    testSkipGap();
-    testMovingSource();
-    testDensity();
-    testModelImport();
-    testImageModel();
-    testModelCanvas();
-    testLineExport();
-    testSegy();
-    testJson();
+    // --part k/n: every n-th test, starting at the k-th (the parts are independent and can run at
+    // the same time). The benchmark needs the machine to itself.
+    int part = 1, parts = 1;
+    if (argc > 2 && std::string(argv[1]) == "--part" &&
+        (std::sscanf(argv[2], "%d/%d", &part, &parts) != 2 || parts < 1 || part < 1 || part > parts)) {
+        std::printf("--part k/n: 1 <= k <= n\n");
+        return 1;
+    }
+    const std::vector<std::pair<const char*, std::function<void()>>> tests = {
+        {"Parity", [&] { testParity(haveGpu); }},
+        {"GpuReinit", [&] { testGpuReinit(haveGpu); }},
+        {"Pixels", [&] { testPixels(); }},
+        {"Instability", [&] { testInstability(haveGpu); }},
+        {"Eikonal", [&] { testEikonal(); }},
+        {"Wavelets", [&] { testWavelets(); }},
+        {"RadiatedPulse", [&] { testRadiatedPulse(); }},
+        {"PipelineMatchesBarrier", [&] { testPipelineMatchesBarrier(); }},
+        {"SourceWaveletController", [&] { testSourceWaveletController(); }},
+        {"ReceiverInterpolation", [&] { testReceiverInterpolation(); }},
+        {"RegridAfterRun", [&] { testRegridAfterRun(); }},
+        {"BoundaryReflections", [&] { testBoundaryReflections(); }},
+        {"Colormaps", [&] { testColormaps(); }},
+        {"CellAverage", [&] { testCellAverage(); }},
+        {"SmoothBoundaries", [&] { testSmoothBoundaries(); }},
+        {"SourceBetweenNodes", [&] { testSourceBetweenNodes(); }},
+        {"PulseEnd", [&] { testPulseEnd(); }},
+        {"SkipGap", [&] { testSkipGap(); }},
+        {"MovingSource", [&] { testMovingSource(); }},
+        {"Density", [&] { testDensity(); }},
+        {"ModelImport", [&] { testModelImport(); }},
+        {"ImageModel", [&] { testImageModel(); }},
+        {"ModelCanvas", [&] { testModelCanvas(); }},
+        {"LineExport", [&] { testLineExport(); }},
+        {"LiveSegyHeaders", [&] { testLiveSegyHeaders(); }},
+        {"ExportTimes", [&] { testExportTimes(); }},
+        {"ChangeDuringRecord", [&] { testChangeDuringRecord(); }},
+        {"SloDelay", [&] { testSloDelay(); }},
+        {"StabilityLimit", [&] { testStabilityLimit(); }},
+        {"ResolutionGauge", [&] { testResolutionGauge(); }},
+        {"GpuRecordLength", [&] { testGpuRecordLength(haveGpu); }},
+        {"Segy", [&] { testSegy(); }},
+        {"Json", [&] { testJson(); }},
+    };
+    std::string times;
+    int ran = 0;
+    for (size_t t = part - 1; t < tests.size(); t += parts, ran++) {
+        const auto t0 = std::chrono::steady_clock::now();
+        tests[t].second();
+        char b[80];
+        std::snprintf(b, sizeof(b), "  %-28s %6.1f s\n", tests[t].first, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        times += b;
+    }
+    std::printf("\n[times] part %d/%d: %d of %d tests\n%s", part, parts, ran, (int)tests.size(), times.c_str());
     if (doBench) bench(haveGpu);
     if (win) glfwDestroyWindow(win);
     glfwTerminate();

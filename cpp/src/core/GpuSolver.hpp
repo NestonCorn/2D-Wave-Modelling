@@ -17,7 +17,7 @@ public:
     // Checks GL version / compute limits. Returns false with a Turkish reason.
     static bool queryCapabilities(std::string& renderer, std::string& reason, long long& maxSsboBytes);
 
-    bool init(int W_sim, int H_sim, int N_REC, int N_OBS, std::string& err);
+    bool init(int W_sim, int H_sim, int N_REC, int N_OBS, std::string& err, int sismoStride = kSismoStride);
     void destroy();
     bool ready() const { return ready_; }
     bool matches(int W, int H, int nRec, int nObs) const {
@@ -33,6 +33,8 @@ public:
     void clearFields();
     void clearPsi();
     void clearSismo();
+    // Samples between two traces in the recording buffer; a new value reallocates it, zeroed
+    bool setSismoStride(int stride, std::string& err);
 
     bool ensurePrograms(int fd_order, std::string& err);
     void submit(const BatchJob& job, unsigned waveTexture);
@@ -52,7 +54,10 @@ private:
 
     bool ready_ = false;
     int W_ = 0, H_ = 0, nRec_ = 0, nObs_ = 0;
+    int stride_ = 0;
     size_t sismoSize_ = 0;
+    void allocBuffer(int b, size_t bytes, bool cpuWritable, std::vector<float>& zeros);   // zero-filled
+    void allocReadback();
     unsigned buf_[15]{};       // SSBOs by binding index (Binding in GpuSolver.cpp)
     size_t bufFloats_[15]{};   // their sizes (floats)
     unsigned clearProg_ = 0;   // kClear

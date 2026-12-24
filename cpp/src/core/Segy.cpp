@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <ctime>
 #include <filesystem>
+#include "SolverTypes.hpp"   // axisWeights
 
 namespace {
 
@@ -61,17 +62,26 @@ std::string jsNum(float v) {
     return std::string(buf, r.ptr);
 }
 
-std::vector<float> resampleGather(const float* sismo, size_t offset, int nTraces, int stride, int oldS, int newS) {
-    std::vector<float> out((size_t)nTraces * newS);
-    for (int tr = 0; tr < nTraces; tr++) {
-        for (int s = 0; s < newS; s++) {
-            double mapped = s * (double)(oldS - 1) / std::max(1, newS - 1);
-            int s0 = (int)std::floor(mapped);
-            int s1 = std::min(s0 + 1, oldS - 1);
-            double f = mapped - s0;
-            double v0 = sismo[offset + (size_t)tr * stride + s0];
-            double v1 = sismo[offset + (size_t)tr * stride + s1];
-            out[(size_t)tr * newS + s] = (float)(v0 * (1 - f) + v1 * f);
+// The output used to be stretched from end to end of the stored record (output sample nOut - 1
+// at the last stored one) and interpolated linearly: arrivals moved by up to 1.4 ms with the
+// record length, and stored samples coarser than 1 ms lost amplitude.
+std::vector<float> resampleGather(const float* sismo, size_t offset, int nTraces, int stride, int nIn, double firstMs, double stepMs,
+                                  int nOut, double outMs) {
+    std::vector<float> out((size_t)nTraces * nOut, 0.0f);
+    if (nIn <= 0 || !(stepMs > 0)) return out;
+    constexpr int NT = 2 * kRecvHalf;
+    for (int s = 0; s < nOut; s++) {
+        int g0;
+        float c[NT];
+        axisWeights((float)((s * outMs - firstMs) / stepMs), g0, c);
+        for (int tr = 0; tr < nTraces; tr++) {
+            const float* in = sismo + offset + (size_t)tr * stride;
+            double v = 0;
+            for (int k = 0; k < NT; k++) {
+                const int g = g0 - kRecvHalf + 1 + k;
+                if (g >= 0) v += (double)c[k] * in[std::min(g, nIn - 1)];   // past the end: the last sample
+            }
+            out[(size_t)tr * nOut + s] = (float)v;
         }
     }
     return out;
@@ -86,7 +96,7 @@ std::vector<std::string> textLines(const SegySpec& S, const std::string& shotLin
     lines.push_back("C 1 SEG-Y REV1 - SLO/CLO ACOUSTIC FDTD SIMULATOR");
     lines.push_back(shotLine);
     lines.push_back("C 3 MODE: " + S.modeLabel + "  DATE: " + now);
-    lines.push_back("C 4 SOURCE X: " + jsNum(S.sourceX) + "m  SOURCE Y: " + jsNum(S.sourceY) + "m");
+    lines.push_back("C 4 SOURCE X: " + jsNum(std::round(S.sourceX * 100) / 100) + "m  SOURCE Y: " + jsNum(S.sourceY) + "m");
     lines.push_back("C 5 SOURCE DEPTH BHD: " + jsNum(S.sourceDepth) + "m");
     lines.push_back("C 6 NUMBER OF TRACES: " + std::to_string(S.nTraces));
     lines.push_back("C 7 SAMPLES PER TRACE: " + std::to_string(S.nSamples));
@@ -97,7 +107,9 @@ std::vector<std::string> textLines(const SegySpec& S, const std::string& shotLin
     lines.push_back("C11 GRID SCALE: " + jsNum(S.SCALE) + "m/CELL  DH=" + jsNum(S.SCALE) + "m");
     lines.push_back("C12 PHYSICAL DOMAIN: " + jsNum(S.domainW) + "m x " + jsNum(S.domainH) + "m");
     lines.push_back("C13 GEOLOGY MODEL: " + S.geology);
-    for (int i = 0; i < 26; i++) lines.push_back("C" + std::to_string(i + 14));
+    lines.push_back("C14 COORDINATES AND DEPTHS IN CENTIMETRES (SCALARS -100), TIME 0 = SHOT");
+    lines.push_back("C15 " + S.note);
+    for (int i = 0; i < 24; i++) lines.push_back("C" + std::to_string(i + 16));
     lines.push_back("C40 END TEXTUAL HEADER");
     return lines;
 }
@@ -138,6 +150,7 @@ void writeTrace(uint8_t* buf, const SegySpec& S, int i, long long seq) {
     SegyReceiver rec = S.receiver(i);
     const long long offset = jsRound(rec.x - S.sourceX);
     const size_t th = 0;
+    auto cm = [](double m) { return jsRound(m * 100.0); };
     dv.i32(th + 0, seq);
     dv.i32(th + 4, seq);
     dv.i32(th + 8, S.shotNum);
@@ -152,17 +165,17 @@ void writeTrace(uint8_t* buf, const SegySpec& S, int i, long long seq) {
     dv.i32(th + 36, offset);
     dv.i32(th + 40, 0);
     dv.i32(th + 44, 0);
-    dv.i32(th + 48, -jsRound(S.sourceDepth));
+    dv.i32(th + 48, -cm(S.sourceDepth));
     dv.i32(th + 52, 0);
     dv.i32(th + 56, 0);
-    dv.i32(th + 60, jsRound(S.oceanY));
-    dv.i32(th + 64, jsRound(rec.depth != 0 ? rec.depth : S.oceanY));
-    dv.i16(th + 68, 1);
-    dv.i16(th + 70, 1);
-    dv.i32(th + 72, jsRound(S.sourceX));
-    dv.i32(th + 76, jsRound(S.sourceY));
-    dv.i32(th + 80, jsRound(rec.x));
-    dv.i32(th + 84, jsRound(rec.y));
+    dv.i32(th + 60, cm(S.waterDepth));
+    dv.i32(th + 64, cm(rec.depth != 0 ? rec.depth : S.waterDepth));
+    dv.i16(th + 68, -100);   // depths and coordinates in centimetres
+    dv.i16(th + 70, -100);
+    dv.i32(th + 72, cm(S.sourceX));
+    dv.i32(th + 76, cm(S.sourceY));
+    dv.i32(th + 80, cm(rec.x));
+    dv.i32(th + 84, cm(rec.y));
     dv.i16(th + 88, 1);
     dv.i16(th + 114, S.nSamples);
     dv.i16(th + 116, S.dtMicros);

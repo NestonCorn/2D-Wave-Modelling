@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <immintrin.h>
+#include "FdCoef.hpp"
 #include "Params.hpp"
 
 namespace {
@@ -13,15 +14,6 @@ using Clock = std::chrono::steady_clock;
 inline double msSince(Clock::time_point a, Clock::time_point b) {
     return std::chrono::duration<double, std::milli>(b - a).count();
 }
-
-// Staggered-grid FD coefficients c_k (k = 1..ORD/2)
-template <int ORD> struct Coef;
-template <> struct Coef<2>  { static constexpr float c[1] = {1.0f}; };
-template <> struct Coef<4>  { static constexpr float c[2] = {9.0f / 8.0f, -1.0f / 24.0f}; };
-template <> struct Coef<6>  { static constexpr float c[3] = {75.0f / 64.0f, -25.0f / 384.0f, 3.0f / 640.0f}; };
-template <> struct Coef<8>  { static constexpr float c[4] = {1225.0f / 1024.0f, -245.0f / 3072.0f, 49.0f / 5120.0f, -5.0f / 7168.0f}; };
-template <> struct Coef<10> { static constexpr float c[5] = {19845.0f / 16384.0f, -735.0f / 8192.0f, 567.0f / 40960.0f,
-                                                             -405.0f / 229376.0f, 35.0f / 294912.0f}; };
 
 // Seismic colormap LUT: black for negative pressure, white for positive,
 // alpha = min(255, |v|*700), cut below 0.001 (initColormap in the HTML).
@@ -298,6 +290,7 @@ void CpuSolver::clearPsi() {
     wait();
     for (auto* v : {&psiVx_, &psiVz_, &psiPx_, &psiPz_}) std::fill(v->begin(), v->end(), 0.0f);
 }
+void CpuSolver::setSismoSize(size_t n) { wait(); sismo_.assign(n, 0.0f); }
 void CpuSolver::clearSismo() { wait(); std::fill(sismo_.begin(), sismo_.end(), 0.0f); }
 void CpuSolver::clearPixels() { wait(); std::fill(pixels_.begin(), pixels_.end(), 0u); }
 
@@ -537,7 +530,8 @@ void CpuSolver::serialRows(int s, int ra, int rb) {
     // pattern; the mean is a box low-pass and gives a smooth trace.)
     if (sd.rec_valid < 0.5f) return;
     const int gy = (int)sd.gy_pix;
-    if (gy < 0 || gy >= kSismoStride) return;
+    const int stride = J.sismoStride;
+    if (gy < 0 || gy >= stride) return;
     float* sis = sismo_.data();
     const float w = sd.rec_w > 0.0f ? sd.rec_w : 1.0f;
     // Receivers are interpolated between grid nodes (node (i, j) sits at (i, j) * SCALE, the
@@ -579,10 +573,10 @@ void CpuSolver::serialRows(int s, int ra, int rb) {
         float rx = sd.cable_head_x - J.cable_len + i * spacing;
         float norm = J.N_REC > 1 ? (float)i / (float)(J.N_REC - 1) : 0.0f;
         float ry = sd.ry_tail + (sd.ry_head - sd.ry_tail) * norm;
-        record(rx / J.SCALE, ry / J.SCALE, (size_t)off + (size_t)i * kSismoStride + gy);
+        record(rx / J.SCALE, ry / J.SCALE, (size_t)off + (size_t)i * stride + gy);
     }
-    const size_t obsBase = (size_t)J.N_REC * 2 * kSismoStride;
-    for (int i = 0; i < J.N_OBS; i++) record(obsX_[i], obsY_[i], obsBase + (size_t)i * kSismoStride + gy);
+    const size_t obsBase = (size_t)J.N_REC * 2 * stride;
+    for (int i = 0; i < J.N_OBS; i++) record(obsX_[i], obsY_[i], obsBase + (size_t)i * stride + gy);
 }
 
 void CpuSolver::pixelPhase(int t) {

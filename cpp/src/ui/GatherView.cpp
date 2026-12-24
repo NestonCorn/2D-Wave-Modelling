@@ -69,7 +69,7 @@ void drawColorbar(const Panel& pn, float clip) {
 }
 
 float totalOffsetMax(const Simulation& sim) {
-    const SimParams& p = sim.p;
+    const SimParams& p = sim.recordParams();
     return (sim.lastMode == Mode::None || sim.lastMode == Mode::Trad) ? (p.src_rec_dist + p.cable_len)
                                                                       : (p.src_rec_dist + p.src_offset + p.cable_len);
 }
@@ -92,7 +92,7 @@ void ensureTexture(GatherView& gv, int slot, int w, int h, bool smooth) {
 void renderTraces(const Panel& pn, Simulation& sim, GatherView& gv, int slot, size_t offset, int count, int max_y,
                   float baseX, float displayW, ImU32 color) {
     if (max_y <= 0 || count <= 0) return;
-    constexpr size_t S = kSismoStride;   // trace stride; sample g is at time g * KS steps
+    const size_t S = sim.sismoStride();   // sample g is at time g * KS steps
     if (offset + (size_t)(count - 1) * S + max_y >= sim.sismo.size()) return;
     const float gain = sim.p.gain;
     const float* data = sim.sismo.data() + offset;
@@ -349,7 +349,7 @@ void handleInput(GatherView& gv, ImVec2 o, float k) {
 
 void drawGatherPanel(Simulation& sim, GatherView& gv, int panel, ImVec2 o, ImVec2 size) {
     const bool isOBS = panel == 1;
-    const SimParams& p = sim.p;
+    const SimParams& p = sim.recordParams();   // while paused the settings may already be the next shot's
     const float k = S(1.0f);
     LW = std::max(120.0f, size.x / k);
     LH = std::max(80.0f, size.y / k);
@@ -361,7 +361,7 @@ void drawGatherPanel(Simulation& sim, GatherView& gv, int panel, ImVec2 o, ImVec
 
     ImDrawList* dl = ImGui::GetWindowDrawList();
     Panel pn{dl, o, k};
-    const float maxMs = (float)p.sismo_ms;
+    const float maxMs = (float)sim.record().ms;
     dl->PushClipRect(pn.P(0, 0), pn.P(LW, LH), true);
 
     // ── Background + grid (clearGather) ──
@@ -411,14 +411,14 @@ void drawGatherPanel(Simulation& sim, GatherView& gv, int panel, ImVec2 o, ImVec
         if (sim.lastMode == Mode::CLO) {
             const float xr2 = MARGIN_LEFT + (1.0f - (p.src_rec_dist + p.src_offset) / total) * PLOT_W;
             const float xl2 = MARGIN_LEFT + (1.0f - (p.src_rec_dist + p.src_offset + p.cable_len) / total) * PLOT_W;
-            renderTraces(pn, sim, gv, 1, (size_t)sim.N_REC * kSismoStride, sim.N_REC, yProgress, xl2, xr2 - xl2, col::data);
+            renderTraces(pn, sim, gv, 1, (size_t)sim.N_REC * sim.sismoStride(), sim.N_REC, yProgress, xl2, xr2 - xl2, col::data);
         }
-    } else if (p.obs_enabled) {
-        renderTraces(pn, sim, gv, 2, (size_t)sim.N_REC * 2 * kSismoStride, sim.N_OBS, yProgress, MARGIN_LEFT, PLOT_W, col::warn);
+    } else if (sim.p.obs_enabled) {
+        renderTraces(pn, sim, gv, 2, (size_t)sim.N_REC * 2 * sim.sismoStride(), sim.N_OBS, yProgress, MARGIN_LEFT, PLOT_W, col::warn);
     }
     dl->AddCallback(ImDrawCallback_ResetRenderState, nullptr);
     dl->PopClipRect();
-    if (gv.vd && (!isOBS || p.obs_enabled)) drawColorbar(pn, 1.0f / std::max(1e-6f, p.gain * 1.5f));
+    if (gv.vd && (!isOBS || sim.p.obs_enabled)) drawColorbar(pn, 1.0f / std::max(1e-6f, sim.p.gain * 1.5f));
 
     // ── Labels (drawGatherLabels) ──
     char buf[64];

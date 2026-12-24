@@ -2,6 +2,7 @@
 #include <atomic>
 #include <cmath>
 #include <future>
+#include <optional>
 #include <string>
 #include <vector>
 #include "CpuSolver.hpp"
@@ -27,8 +28,14 @@ struct Badge {
 };
 
 struct NumericalStatus {
-    double dt_max, cfl_ratio, ppw;
-    int min_ppw;
+    double dt_max, cfl_ratio;
+    double fTop;         // highest frequency of the source (Hz): 5 % of the spectrum's peak
+    double ppw;          // grid points per wavelength at fTop in the slowest medium
+    double distortion;   // waveform error after 1000 m in the slowest medium (waveDistortion, 0..1)
+    // Grid spacing (m, steps of 0.5) and time coefficient (steps of 0.05) that keep the distortion
+    // within 5 % with the least computing; 0: finer than 0.5 m needed
+    double dhSuggest, dtSuggest;
+    int level() const { return distortion <= 0.05 ? 0 : distortion <= 0.25 ? 1 : 2; }   // good / fair / poor
 };
 
 // Simulation controller: the global state and event handlers of the HTML page
@@ -108,7 +115,8 @@ public:
     // parameter, the ship moving at the set speed through the record (the streamer moves,
     // each source stays where it fired). Each station starts from a quiet wavefield.
     //   Trad  one shot, one record.
-    //   SLO   the source vessel (src_offset ahead) fires 25 steps later: one blended record.
+    //   SLO   the source vessel (src_offset ahead) fires sloDelayMs() later: one blended record;
+    //         the firing times of every shot go to line_slo_shots.csv.
     //   CLO   the source vessel fires when the main record ends: a second record of the
     //         recording length (streamer -> line_streamer_src.segy, OBS -> line_obs.segy).
     // Gathers are appended to line_streamer.segy / line_obs.segy in a new folder under
@@ -138,15 +146,32 @@ public:
     // Expanding box for drawing (getEikonalBox(cycle_t * dt_phy) with the toggles applied)
     bool drawBox(EikBox& out) const;
     double dtPhy() const { return (SCALE / 6000.0) * p.dt; }
-    // Length of the record in time steps. Sample g of a trace is the mean of the steps
-    // t_local in [g k, g k + k - 1] (k = sismoStepsPerSample(), the smallest that fits the
-    // record in kSismoStride samples): every sample spans the same time, so the wavelet is
-    // sampled at evenly spaced times on every trace.
-    double sismoSteps() const { return std::floor((p.sismo_ms * 6.0) / (SCALE * p.dt)); }
-    int sismoStepsPerSample() const { return std::max(1, (int)std::ceil(sismoSteps() / kSismoStride)); }
-    int sismoSamples() const {
-        return std::clamp((int)std::ceil(sismoSteps() / sismoStepsPerSample()), 1, kSismoStride);
-    }
+    // How the traces in `sismo` are stored. Sample g is the mean of the steps t_local in
+    // [g k, g k + k - 1] (k = perSample). k is the largest that keeps a sample within 1 ms and
+    // within a 20th of the dominant period, whatever the record length: the same wave gives the
+    // same samples in a short and in a long record. (k used to be what fitted the record in 4096
+    // samples: 2.7 ms at 10 s, a quarter of the period of a 50 Hz wavelet's upper band.)
+    // Fixed when a shot fires; settings changed later take effect with the next one.
+    struct RecordLayout {
+        int ms = 0;             // record length
+        double steps = 0;       // the same in time steps
+        int perSample = 1;      // time steps per stored sample
+        int samples = 1;        // stored samples per trace, also the stride between traces
+        double dtMs = 0;        // time step (ms)
+        double firstMs() const { return 0.5 * (perSample - 1) * dtMs; }   // time of sample 0 (its centre)
+        double sampleMs() const { return perSample * dtMs; }
+        bool operator==(const RecordLayout&) const = default;
+    };
+    const RecordLayout& record() const { return rec_; }
+    double sismoSteps() const { return rec_.steps; }
+    int sismoStepsPerSample() const { return rec_.perSample; }
+    int sismoSamples() const { return rec_.samples; }
+    int sismoStride() const { return rec_.samples; }
+    // The settings the record on screen was made with (idle: the current ones)
+    const SimParams& recordParams() const { return mode == Mode::None ? p : atShot_; }
+    // SLO: how long after the ship the source vessel fires in shot n (1, 2, ...): slo_delay_ms
+    // plus a random part up to slo_dither_ms. The sequence is the same in every run.
+    double sloDelayMs(int shot) const;
     int sjSurf() const { return (int)std::floor(OCEAN_Y / SCALE + 1e-6); }   // OCEAN_Y is a node (regridNow)
     // Streamer from its tail to its head receiver: (N_REC - 1) receiver spacings, at most the
     // cable length (a spacing that does not divide the cable leaves the rest of it unused)
@@ -213,6 +238,10 @@ private:
     void clearSismoAll();
     void clearWaveTexture();
     void createWaveTexture();
+    RecordLayout layoutFor(const SimParams& q) const;
+    void layoutRecord();             // rec_ for the current settings; reallocates the recordings if it changed
+    void beginCycle(double shipX);   // quiet field, empty record, fires the shot(s) with the ship at shipX
+    void restartShot();              // a setting changed during a record
     void waitInFlight(bool apply);
     void completeBatch();
     void loopIteration();
@@ -222,6 +251,10 @@ private:
     void finishEikonal();
     void waitEikonal();
     void segySnapshotAndSave();
+    // One gather of the current record (streamer or OBS, of the main or the CLO source vessel's
+    // shot): its samples at 1 ms and its headers, with the positions at the firing instant
+    std::vector<float> gatherSamples(bool srcVessel, bool obs) const;
+    SegySpec gatherSpec(bool srcVessel, bool obs) const;
     void beginLineShot();
     void lineIteration();
     void finishLine(bool ok, const std::string& why);
@@ -282,6 +315,24 @@ private:
 
     std::vector<uint32_t> zeroTex_;
 
+    // Current shot cycle
+    RecordLayout rec_;
+    SimParams atShot_;               // the settings it started with
+    double cycleShipX_ = 0;          // ship x when it started
+    double switchStep_ = 0;          // step at which the CLO source vessel fires / the next shot is due (inf: never)
+    int shotsBefore_[2] = {0, 0};    // shotsMain, shotsSrc when it started
+    bool restart_ = false;           // the grid was rebuilt under it
+    std::optional<double> restartX_; // the ship was moved there by hand under it
+    struct Fired { double srcX = 0, headX = 0, delayMs = 0; } fired_[2];   // main, source vessel: source and cable head x at firing
+    std::vector<float> obsMain_;     // CLO: OBS recordings at the end of the main record
+
+    mutable struct StatusCache {     // numericalStatus(): the distortion is an integral over the spectrum
+        int order = -1;
+        Wavelet wavelet{};
+        double freq = 0, dt = 0, dh = 0, vmin = 0, vmax = 0;
+        double fTop = 0, distortion = 0, dhSuggest = 0, dtSuggest = 0;
+    } status_;
+
     // Line simulation
     struct LineJob {
         bool active = false;
@@ -289,8 +340,6 @@ private:
         double firstX = 0, interval = 25;
         Mode mode = Mode::Trad;
         int phase = 0;                  // CLO: 0 main record, 1 source-vessel record
-        double shotShipX = 0;           // ship x when the current record's shot fired
-        std::vector<float> obsMain;     // CLO: OBS gather at the end of the main record
         double savedShipX = 0;
         std::string dir;
         SegyLineWriter streamer, streamerSrc, obs;
@@ -309,5 +358,5 @@ private:
     } glide_;
     double now_ = 0;
     bool glideStep();                   // true while gliding (no wave steps this frame)
-    double cloSwitchStep(double mps) const;   // CLO: step at which the source vessel fires
+    double cycleSwitchStep() const;
 };

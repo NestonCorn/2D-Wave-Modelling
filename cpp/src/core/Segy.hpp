@@ -6,7 +6,9 @@
 #include <string>
 #include <vector>
 
-// SEG-Y Rev 1 writer (IEEE float32, big-endian), byte-compatible with buildSEGYFile in the HTML.
+// SEG-Y Rev 1 writer (IEEE float32, big-endian). Coordinates and depths are in centimetres
+// with scalars -100 (whole metres made a 6.25 m receiver spacing 7, 6, 6); the source-receiver
+// offset (bytes 37-40) has no scalar in the standard and stays in whole metres.
 struct SegyReceiver { double x, y, depth; };
 
 struct SegySpec {
@@ -17,8 +19,9 @@ struct SegySpec {
     std::function<SegyReceiver(int)> receiver;
     // Textual header metadata
     int fd_order = 10;
-    double freq = 50, SCALE = 4, domainW = 1200, domainH = 480, oceanY = 80;
+    double freq = 50, SCALE = 4, domainW = 1200, domainH = 480, waterDepth = 80;   // waterDepth: at the source
     std::string geology = "SALT";
+    std::string note;                // one more textual header line (up to 76 characters)
 };
 
 std::vector<uint8_t> buildSegy(const SegySpec& s);
@@ -48,9 +51,11 @@ private:
     long long seq_ = 0;
 };
 
-// Linear resampler: traces of oldSamples samples (stored `stride` apart) → newSamples samples
-// (1 ms each in practice)
-std::vector<float> resampleGather(const float* sismo, size_t offset, int nTraces, int stride, int oldSamples, int newSamples);
+// Traces of nIn samples (stored `stride` apart) taken at firstMs + g * stepMs → nOut samples at
+// s * outMs, both from the shot instant: windowed-sinc interpolation at the physical time of
+// each sample. Zero before the first stored sample (the wave has not left yet).
+std::vector<float> resampleGather(const float* sismo, size_t offset, int nTraces, int stride, int nIn, double firstMs, double stepMs,
+                                  int nOut, double outMs = 1.0);
 
 // JavaScript-style number → string (shortest round-trip, no trailing ".0")
 std::string jsNum(double v);

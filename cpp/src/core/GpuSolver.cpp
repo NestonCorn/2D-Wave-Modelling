@@ -77,11 +77,42 @@ void GpuSolver::destroy() {
     ready_ = false;
 }
 
-bool GpuSolver::init(int W, int H, int nRec, int nObs, std::string& err) {
+void GpuSolver::allocBuffer(int b, size_t bytes, bool cpuWritable, std::vector<float>& zeros) {
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, buf_[b]);
+    bytes = std::max<size_t>(bytes, 16);
+    if (zeros.size() * 4 < bytes) zeros.assign(bytes / 4 + 1, 0.0f);
+    if (glBufferStorage) glBufferStorage(GL_SHADER_STORAGE_BUFFER, bytes, zeros.data(), cpuWritable ? GL_DYNAMIC_STORAGE_BIT : 0);
+    else glBufferData(GL_SHADER_STORAGE_BUFFER, bytes, zeros.data(), cpuWritable ? GL_DYNAMIC_DRAW : GL_STATIC_DRAW);
+    bufFloats_[b] = bytes / 4;
+}
+
+void GpuSolver::allocReadback() {
+    if (!readback_) glGenBuffers(1, &readback_);
+    glBindBuffer(GL_COPY_WRITE_BUFFER, readback_);
+    glBufferData(GL_COPY_WRITE_BUFFER, (sismoSize_ + (size_t)W_) * 4, nullptr, GL_STREAM_READ);   // sismo + probe row
+}
+
+bool GpuSolver::setSismoStride(int stride, std::string& err) {
+    if (!ready_ || stride == stride_) return ready_;
+    wait();
+    while (glGetError() != GL_NO_ERROR) {}
+    stride_ = stride;
+    sismoSize_ = (size_t)(nRec_ * 2 + nObs_) * stride;
+    sismo_.assign(sismoSize_, 0.0f);
+    glDeleteBuffers(1, &buf_[B_SISMO]);   // immutable storage: a new buffer
+    glGenBuffers(1, &buf_[B_SISMO]);
+    std::vector<float> zeros;
+    allocBuffer(B_SISMO, sismoSize_ * 4, false, zeros);
+    allocReadback();
+    if (glGetError() == GL_OUT_OF_MEMORY) { err = "GPU belleği yetersiz (GL_OUT_OF_MEMORY)."; return false; }
+    return true;
+}
+
+bool GpuSolver::init(int W, int H, int nRec, int nObs, std::string& err, int sismoStride) {
     destroy();
-    W_ = W; H_ = H; nRec_ = nRec; nObs_ = nObs;
+    W_ = W; H_ = H; nRec_ = nRec; nObs_ = nObs; stride_ = sismoStride;
     const size_t N = (size_t)W * H;
-    sismoSize_ = (size_t)(nRec * 2 + nObs) * kSismoStride;
+    sismoSize_ = (size_t)(nRec * 2 + nObs) * stride_;
     sismo_.assign(sismoSize_, 0.0f);
 
     glGenBuffers(B_COUNT, buf_);
@@ -95,19 +126,11 @@ bool GpuSolver::init(int W, int H, int nRec, int nObs, std::string& err) {
     // from a deleted buffer's contents (Vz came up holding the previous velocity model) and
     // a cleared wavefield kept its old values. Runtime clears go through kClear (zeroBuffer).
     std::vector<float> zeros;
-    auto alloc = [&](int b, size_t bytes, bool cpuWritable) {
-        glBindBuffer(GL_SHADER_STORAGE_BUFFER, buf_[b]);
-        bytes = std::max<size_t>(bytes, 16);
-        if (zeros.size() * 4 < bytes) zeros.assign(bytes / 4 + 1, 0.0f);
-        if (glBufferStorage) glBufferStorage(GL_SHADER_STORAGE_BUFFER, bytes, zeros.data(), cpuWritable ? GL_DYNAMIC_STORAGE_BIT : 0);
-        else glBufferData(GL_SHADER_STORAGE_BUFFER, bytes, zeros.data(), cpuWritable ? GL_DYNAMIC_DRAW : GL_STATIC_DRAW);
-        bufFloats_[b] = bytes / 4;
-    };
-    for (int b : {B_P, B_VX, B_VZ, B_K, B_PSIVX, B_PSIVZ, B_PSIPX, B_PSIPZ, B_BUOYX, B_BUOYZ}) alloc(b, N * 4, false);
-    alloc(B_CPML, (size_t)(2 * W + 2 * H) * 4, true);
-    alloc(B_SISMO, sismoSize_ * 4, false);
-    alloc(B_STEPS, (size_t)MAX_STEPS * sizeof(StepData), true);
-    alloc(B_OBS, (size_t)std::max(1, nObs) * 8, true);
+    for (int b : {B_P, B_VX, B_VZ, B_K, B_PSIVX, B_PSIVZ, B_PSIPX, B_PSIPZ, B_BUOYX, B_BUOYZ}) allocBuffer(b, N * 4, false, zeros);
+    allocBuffer(B_CPML, (size_t)(2 * W + 2 * H) * 4, true, zeros);
+    allocBuffer(B_SISMO, sismoSize_ * 4, false, zeros);
+    allocBuffer(B_STEPS, (size_t)MAX_STEPS * sizeof(StepData), true, zeros);
+    allocBuffer(B_OBS, (size_t)std::max(1, nObs) * 8, true, zeros);
     {   // receiver interpolation kernel: constant, uploaded once
         const std::vector<float>& tb = recvKernelTable();
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, buf_[B_RECVK]);
@@ -119,9 +142,7 @@ bool GpuSolver::init(int W, int H, int nRec, int nObs, std::string& err) {
     glBindBuffer(GL_UNIFORM_BUFFER, ubo_);
     glBufferData(GL_UNIFORM_BUFFER, sizeof(ParamsUBO), nullptr, GL_DYNAMIC_DRAW);
 
-    glGenBuffers(1, &readback_);
-    glBindBuffer(GL_COPY_WRITE_BUFFER, readback_);
-    glBufferData(GL_COPY_WRITE_BUFFER, (sismoSize_ + (size_t)W) * 4, nullptr, GL_STREAM_READ);   // sismo + probe row
+    allocReadback();
     probe_.assign(W, 0.0f);
     probeValid_ = false;
 
@@ -260,7 +281,7 @@ void GpuSolver::submit(const BatchJob& J, unsigned waveTex) {
     u.boxX0 = J.bxmin; u.boxY0 = J.bymin; u.boxX1 = J.bxmax; u.boxY1 = J.bymax;
     u.sjSurf = J.sj_surf; u.nRec = nRec_; u.nObs = nObs_;
     u.freeSurf = J.freeSurface ? 1 : 0; u.dt = J.dt; u.scale = J.SCALE;
-    u.cable = J.cable_len; u.gain = J.gainNorm; u.GH_ = kSismoStride;   // trace stride of the sismo buffer
+    u.cable = J.cable_len; u.gain = J.gainNorm; u.GH_ = stride_;   // trace stride of the sismo buffer
     glBindBuffer(GL_UNIFORM_BUFFER, ubo_);
     glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(u), &u);
     glBindBufferBase(GL_UNIFORM_BUFFER, 0, ubo_);

@@ -33,6 +33,7 @@ public:
     void clearFields();     // P, Vx, Vz
     void clearPsi();        // CPML memory variables
     void clearSismo();
+    void setSismoSize(size_t n);   // recording buffer, zeroed (the record length changed)
     void clearPixels();
 
     void submit(const BatchJob& job);

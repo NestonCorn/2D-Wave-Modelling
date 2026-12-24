@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdint>
 #include <vector>
+#include "Params.hpp"
 
 // Per-step source / receiver data, precomputed on the CPU once per batch and
 // consumed by both engines (64 bytes, std430-compatible; mirrors StepData in gpu_engine.js).
@@ -76,7 +77,7 @@ struct StepData {
     float si1, sj1, val1, act1;     // secondary shot (SLO src / CLO second ship)
     float sxShip;                   // ship x (m) after this step's movement
     float gy_pix;                   // sismogram sample for this step
-    float sismo_off;                // 0 or N_REC*kSismoStride (CLO second shot block)
+    float sismo_off;                // 0 or N_REC*sismoStride (CLO second shot block)
     float rec_valid;                // 1 = record this step
     float ry_head, ry_tail;         // cable head / tail depth (absolute, m)
     float cable_head_x;             // x of the cable head (m)
@@ -99,6 +100,7 @@ struct BatchJob {
 
     // Receivers
     int N_REC = 0, N_OBS = 0;
+    int sismoStride = kSismoStride; // samples between two traces in the recording buffer
     float cable_len = 0, SCALE = 1;
     const float* obsX = nullptr;    // N_OBS receiver x (m)
     const float* obsY = nullptr;    // N_OBS receiver depth (m, already +4)

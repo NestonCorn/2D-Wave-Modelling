@@ -58,6 +58,7 @@ target_link_libraries(imgui PUBLIC glfw)
 add_library(fdtd_core STATIC
     src/core/Geology.cpp
     src/core/Cpml.cpp
+    src/core/Dispersion.cpp
     src/core/Eikonal.cpp
     src/core/CpuSolver.cpp
     src/core/GpuSolver.cpp

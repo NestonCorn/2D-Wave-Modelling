@@ -265,7 +265,8 @@ void App::commandBar(ImVec2 o, ImVec2 size) {
         int ms = sim_.p.sismo_ms;
         ImGui::InputInt("##recLen", &ms, 0, 0);
         if (ImGui::IsItemDeactivatedAfterEdit()) sim_.p.sismo_ms = std::clamp(ms, 500, 10000);
-        Tip("Her atışın kayıt süresi (500 – 10000 ms). Kayıtların zaman ekseni de budur.");
+        Tip("Her atışın kayıt süresi (500 – 10000 ms). Kayıtların zaman ekseni de budur. Kaydı etkileyen bir ayar atış sürerken "
+            "değişirse atış aynı yerden baştan başlar.");
         ImGui::PopStyleColor();
         ImGui::PopFont();
         x = ImGui::GetItemRectMax().x + S(6);
@@ -699,6 +700,13 @@ void App::sectionGeometry() {
     if (ParamRow("Ana gemi konumu X (m)", "shipX", &shipX, 100, std::max(110.0f, shipMax), 10, "%.0f")) sim_.onShipX(shipX);
     if (ParamRow("Kaynak gemisi uzaklığı (m)", "srcOff", &p.src_offset, 0, 800, 10, "%.0f")) sim_.onSourceOffset();
     Tip("SLO ve CLO kiplerinde ikinci geminin ana gemiye uzaklığı.");
+    if ((sim_.mode != Mode::None ? sim_.mode : modeOf(selMode_)) == Mode::SLO) {
+        ParamRow("SLO gecikmesi (ms)", "sloDelay", &p.slo_delay_ms, 0, 1000, 1, "%.1f");
+        Tip("Kaynak gemisi, ana gemiden bu kadar sonra aynı kayda atar.");
+        ParamRow("SLO rastgele ek gecikme (ms)", "sloDither", &p.slo_dither_ms, 0, 1000, 5, "%.1f");
+        Tip("Her atışta gecikmeye 0 ile bu değer arasında rastgele bir süre eklenir (karışık kayıtları ayırma çalışmaları için). "
+            "Atışların gecikmeleri her çalıştırmada aynıdır; SEG-Y başlığına, hat simülasyonunda line_slo_shots.csv dosyasına yazılır.");
+    }
     ParamRow("Gemi – kaynak (m)", "shipSrc", &p.ship_src_dist, 0, 300, 10, "%.0f");
     ParamRow("Kaynak – ilk alıcı (m)", "srcRec", &p.src_rec_dist, 0, 500, 10, "%.0f");
     ParamRow("Gemi hızı (knot)", "speed", &p.ship_speed_knots, 0, 12, 0.5f, "%.1f");
@@ -739,10 +747,19 @@ void App::sectionNumerics(double now) {
     Tip("Zaman adımının kararlılık sınırına oranı. %100'ü aşarsa simülasyon patlar.");
     std::snprintf(b, sizeof(b), "en fazla %.2f", ns.dt_max);
     ReadoutRow("Zaman katsayısı sınırı", b);
-    const int pLevel = ns.ppw >= ns.min_ppw * 1.5 ? 0 : ns.ppw >= ns.min_ppw ? 1 : 2;
-    std::snprintf(b, sizeof(b), "%.1f (en az %d)", ns.ppw, ns.min_ppw);
-    ReadoutRow("Dalga boyu başına nokta", b, levelColor(pLevel));
-    Tip("En yavaş hızdaki en kısa dalga boyunu kaç ızgara noktasının örneklediği. Azsa sayısal dağılım (dispersion) görülür.");
+    std::snprintf(b, sizeof(b), "%%%.*f", ns.distortion < 0.1 ? 1 : 0, ns.distortion * 100);
+    ReadoutRow("1000 m'de dalga bozulması", b, levelColor(ns.level()));
+    Tip("Izgaranın ve zaman adımının, en yavaş ortamda 1000 m yol alan dalganın şeklini ne kadar bozduğu (sayısal dağılım). "
+        "%5'e kadar iyi, %25'in üstü kötü. Bozulma yolla birlikte büyür.");
+    std::snprintf(b, sizeof(b), "%.1f (%.0f Hz'de)", ns.ppw, ns.fTop);
+    ReadoutRow("En kısa dalga boyunda nokta", b);
+    Tip("Dalgacığın taşıdığı en yüksek frekansta, en yavaş hızdaki dalga boyuna düşen ızgara noktası sayısı. Ricker'da bu frekans "
+        "baskın frekansın yaklaşık 2,4 katıdır.");
+    if (ns.dhSuggest > 0) std::snprintf(b, sizeof(b), "%.1f m, %.2f", ns.dhSuggest, ns.dtSuggest);
+    else std::snprintf(b, sizeof(b), "0.5 m'den ince");
+    ReadoutRow("Öneri (ızgara, katsayı)", b);
+    Tip("Bozulmayı %5'in altında tutan, en az hesap isteyen ızgara aralığı ve zaman katsayısı. İnce katmanlar ve eğimli sınırlar "
+        "daha ince ızgara isteyebilir.");
     ImGui::Dummy(ImVec2(0, S(4)));
 }
 
@@ -830,7 +847,7 @@ void App::sectionLine() {
     caption("Hat");
     static const char* modeNames[] = {"Geleneksel", "SLO (eşzamanlı)", "CLO (ardışık)"};
     ReadoutRow("Atış kipi", modeNames[indexOf(lineMode)]);
-    Tip("Komut çubuğunda seçili kip. SLO'da kaynak gemisi 25 adım sonra aynı kayda atar; CLO'da ana kayıt bitince "
+    Tip("Komut çubuğunda seçili kip. SLO'da kaynak gemisi ayarlanan gecikmeyle aynı kayda atar; CLO'da ana kayıt bitince "
         "kaynak gemisi atar ve ikinci bir kayıt alınır.");
     std::snprintf(b, sizeof(b), "%.0f – %.0f m", firstX, lastX);
     ReadoutRow("Atış konumları", b);
@@ -849,6 +866,11 @@ void App::sectionLine() {
     if (twoShips) {
         std::snprintf(b, sizeof(b), "%g m önde", p.src_offset);
         ReadoutRow("Kaynak gemisi", b);
+        if (lineMode == Mode::SLO) {
+            if (p.slo_dither_ms > 0) std::snprintf(b, sizeof(b), "%g – %g ms", p.slo_delay_ms, p.slo_delay_ms + p.slo_dither_ms);
+            else std::snprintf(b, sizeof(b), "%g ms", p.slo_delay_ms);
+            ReadoutRow("Kaynak gemisinin gecikmesi", b);
+        }
     }
 
     caption("Kayıt");
@@ -860,6 +882,7 @@ void App::sectionLine() {
     std::string files = "line_streamer.segy";
     if (lineMode == Mode::CLO) files += ", line_streamer_src.segy";
     if (p.obs_enabled) files += ", line_obs.segy";
+    if (lineMode == Mode::SLO) files += ", line_slo_shots.csv";
     Hint(files.c_str(), col::text);
 
     caption("Kaynak");
@@ -901,9 +924,8 @@ void App::sectionLine() {
     const int cflLevel = ns.cfl_ratio < 0.85 ? 0 : ns.cfl_ratio < 1.0 ? 1 : 2;
     std::snprintf(b, sizeof(b), "%%%d", (int)std::lround(ns.cfl_ratio * 100));
     ReadoutRow("CFL oranı", b, levelColor(cflLevel));
-    const int pLevel = ns.ppw >= ns.min_ppw * 1.5 ? 0 : ns.ppw >= ns.min_ppw ? 1 : 2;
-    std::snprintf(b, sizeof(b), "%.1f", ns.ppw);
-    ReadoutRow("Dalga boyu başına nokta", b, levelColor(pLevel));
+    std::snprintf(b, sizeof(b), "%%%.*f", ns.distortion < 0.1 ? 1 : 0, ns.distortion * 100);
+    ReadoutRow("1000 m'de dalga bozulması", b, levelColor(ns.level()));
     ImGui::Dummy(ImVec2(0, S(4)));
 }
 
@@ -1116,9 +1138,8 @@ void App::statusBar(ImVec2 o, ImVec2 size) {
     const int cflLevel = ns.cfl_ratio < 0.85 ? 0 : ns.cfl_ratio < 1.0 ? 1 : 2;
     std::snprintf(b, sizeof(b), "CFL %%%d", (int)std::lround(ns.cfl_ratio * 100));
     item(b, col::text, levelColor(cflLevel));
-    const int pLevel = ns.ppw >= ns.min_ppw * 1.5 ? 0 : ns.ppw >= ns.min_ppw ? 1 : 2;
-    std::snprintf(b, sizeof(b), "Dalga boyu başına %.1f nokta", ns.ppw);
-    item(b, col::text, levelColor(pLevel));
+    std::snprintf(b, sizeof(b), "1000 m'de bozulma %%%.*f", ns.distortion < 0.1 ? 1 : 0, ns.distortion * 100);
+    item(b, col::text, levelColor(ns.level()));
     if (sim_.usingGpu()) item("GPU", col::text);
     else {
         std::snprintf(b, sizeof(b), "CPU, %d iş parçacığı", sim_.cpuThreads());

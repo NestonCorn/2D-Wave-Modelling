@@ -35,6 +35,8 @@ std::string paramsToJson(const SimParams& p, double shipX) {
     j["sl_srcRec"] = jsNum(p.src_rec_dist);
     j["sl_shipSpeed"] = jsNum(p.ship_speed_knots);
     j["sl_shot"] = jsNum(p.shot_interval);
+    j["slo_delay_ms"] = jsNum(p.slo_delay_ms);
+    j["slo_dither_ms"] = jsNum(p.slo_dither_ms);
     j["sl_geoModel"] = geoName(p.geology);
     j["sl_uiWidth"] = jsNum(p.domain_W);
     j["sl_uiHeight"] = jsNum(p.domain_H);
@@ -104,6 +106,9 @@ bool paramsFromJson(const std::string& text, SimParams& p, double& shipX, std::s
     if (num(j, "sl_srcRec", v)) p.src_rec_dist = (float)v;
     if (num(j, "sl_shipSpeed", v)) p.ship_speed_knots = (float)v;
     if (num(j, "sl_shot", v)) p.shot_interval = (float)v;
+    // Files from before the setting existed: the delay was 25 time steps
+    p.slo_delay_ms = num(j, "slo_delay_ms", v) ? (float)v : 25.0f * p.dh * p.dt / 6.0f;
+    p.slo_dither_ms = num(j, "slo_dither_ms", v) ? (float)v : 0.0f;
     if (j.contains("sl_geoModel") && j["sl_geoModel"].is_string()) {
         std::string g = j["sl_geoModel"].get<std::string>();
         p.geology = g == "flat" ? GeologyModel::Flat : g == "fault" ? GeologyModel::Fault
